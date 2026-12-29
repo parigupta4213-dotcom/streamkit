@@ -88,7 +88,7 @@ DEPLOYMENTS: Dict[str, Dict[str, Any]] = {
 SOURCES: Dict[str, Dict[str, Any]] = {
     "smartphone": {
         "label": "Smartphone",
-        "description": "Use Moblin, Larix Broadcaster or another phone encoder with RTMP or SRT.",
+        "description": "Use IRL Pro, Moblin, Larix Broadcaster or another phone encoder with RTMP or SRT.",
         "encoder_profiles": ["moblin", "larix", "generic-rtmp-srt"],
         "default_protocol": "srt",
         "guide": "docs/guides/smartphone-encoder.md",
@@ -233,6 +233,8 @@ class SetupConfig:
     srt_min_latency_ms: int = 120
     api_port: int = 9997
     metrics_port: int = 9998
+    tunnel_monitoring: bool = False
+    tunnel_api_port: Optional[int] = None
     stream_key: str = "main"
     backup_stream_key: Optional[str] = None
     obs_host: str = "127.0.0.1"
@@ -250,11 +252,11 @@ class SetupConfig:
     _obs_password_set: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if self.deployment not in DEPLOYMENTS:
+        if not isinstance(self.deployment, str) or self.deployment not in DEPLOYMENTS:
             raise ValueError(
                 f"unsupported deployment type: {self.deployment!r} (choose from {', '.join(DEPLOYMENTS)})"
             )
-        if self.source not in SOURCES:
+        if not isinstance(self.source, str) or self.source not in SOURCES:
             raise ValueError(
                 f"unsupported streaming source: {self.source!r} (choose from {', '.join(SOURCES)})"
             )
@@ -268,6 +270,12 @@ class SetupConfig:
         object.__setattr__(self, "srt_port", _port(self.srt_port, "srt_port"))
         object.__setattr__(self, "api_port", _port(self.api_port, "api_port"))
         object.__setattr__(self, "metrics_port", _port(self.metrics_port, "metrics_port"))
+        if not isinstance(self.tunnel_monitoring, bool):
+            raise ValueError("tunnel_monitoring must be true or false")
+        if self.tunnel_api_port is not None:
+            object.__setattr__(self, "tunnel_api_port", _port(self.tunnel_api_port, "tunnel_api_port"))
+        if self.tunnel_monitoring and self.tunnel_api_port is None:
+            raise ValueError("tunnel_api_port is required when tunnel_monitoring is enabled")
         if isinstance(self.srt_min_latency_ms, bool) or not isinstance(self.srt_min_latency_ms, int):
             raise ValueError("srt_min_latency_ms must be an integer")
         if not 1 <= self.srt_min_latency_ms <= 60000:
@@ -343,6 +351,8 @@ class SetupConfig:
             "srt_min_latency_ms": self.srt_min_latency_ms,
             "api_port": self.api_port,
             "metrics_port": self.metrics_port,
+            "tunnel_monitoring": self.tunnel_monitoring,
+            "tunnel_api_port": self.tunnel_api_port,
             "stream_key": self.stream_key,
             "backup_stream_key": self.backup_stream_key,
             "obs_host": self.obs_host,
@@ -378,38 +388,16 @@ class SetupConfig:
 
     # -- secret-free views --------------------------------------------------
     def safe_export(self) -> Dict[str, Any]:
-        """Export settings without secrets; safe to share or commit."""
+        """Share setup choices without disclosing keys, addresses or scene names."""
+        summary = _redacted_config_summary(self)
+        for key in ("stream_key", "backup_stream_key", "obs_password"):
+            summary[key + "_configured"] = bool(summary.pop(key))
         return {
             "version": 1,
             "secrets_included": False,
-            "note": "Stream keys and the OBS password are omitted. Enter them again when you import this file.",
-            "config": {
-                "deployment": self.deployment,
-                "source": self.source,
-                "preferred_protocol": self.preferred_protocol,
-                "advertise_host": self.advertise_host,
-                "listen_host": self.listen_host,
-                "rtmp_port": self.rtmp_port,
-                "srt_port": self.srt_port,
-                "srt_min_latency_ms": self.srt_min_latency_ms,
-                "api_port": self.api_port,
-                "metrics_port": self.metrics_port,
-                "stream_key_configured": True,
-                "backup_stream_key_configured": self.backup_stream_key is not None,
-                "obs_host": self.obs_host,
-                "obs_port": self.obs_port,
-                "obs_tls": self.obs_tls,
-                "obs_password_configured": bool(self.obs_password),
-                "live_scene": self.live_scene,
-                "brb_scene": self.brb_scene,
-                "connection_lost_scene": self.connection_lost_scene,
-                "reconnecting_scene": self.reconnecting_scene,
-                "low_bitrate_kbps": self.low_bitrate_kbps,
-                "recovery_delay_s": self.recovery_delay_s,
-                "completed_steps": list(self.completed_steps),
-                "verified_at": self.verified_at,
-            },
-            "endpoints": ingest_endpoints(self, reveal=False, full_redact=True),
+            "note": "Shareable summary only. Re-enter addresses, scene names and credentials locally.",
+            "config": summary,
+            "endpoints": redacted_endpoints(self),
         }
 
     def with_completed(self, *steps: str) -> "SetupConfig":
@@ -524,7 +512,8 @@ def ingest_endpoints(
 
 
 def redacted_endpoints(config: SetupConfig) -> Dict[str, Any]:
-    return ingest_endpoints(config, reveal=False, full_redact=True)
+    safe = replace(config, advertise_host=_shared_host(config.advertise_host))
+    return ingest_endpoints(safe, reveal=False, full_redact=True)
 
 
 def test_stream_instructions(config: SetupConfig, *, reveal: bool = False) -> List[str]:
@@ -554,7 +543,7 @@ def test_stream_instructions(config: SetupConfig, *, reveal: bool = False) -> Li
             )
         if config.source == "smartphone":
             steps.append(
-                "For Moblin or Larix choose Custom and SRT or RTMP. BELABOX and SRTLA need a separate SRTLA receiver that sends SRT to this relay."
+                "For IRL Pro, Moblin or Larix choose SRT or RTMP. Use a private LAN or VPN. BELABOX and SRTLA need a separate SRTLA receiver that sends SRT to this relay."
             )
     else:
         if config.preferred_protocol == "srt":
@@ -591,6 +580,8 @@ def public_setup_payload(config: SetupConfig, *, configured: bool = True) -> Dic
             "srt_min_latency_ms": config.srt_min_latency_ms,
             "api_port": config.api_port,
             "metrics_port": config.metrics_port,
+            "tunnel_monitoring": config.tunnel_monitoring,
+            "tunnel_api_port": config.tunnel_api_port,
             "stream_key_masked": mask_secret(config.stream_key),
             "stream_key_configured": True,
             "backup_stream_key_masked": (
@@ -675,6 +666,8 @@ _NON_SECRET_UPDATE_FIELDS = {
     "srt_min_latency_ms",
     "api_port",
     "metrics_port",
+    "tunnel_monitoring",
+    "tunnel_api_port",
     "obs_host",
     "obs_port",
     "obs_tls",
@@ -814,8 +807,8 @@ def build_reliability_config(config: SetupConfig) -> ReliabilityConfig:
     return config.reliability_config()
 
 
-def render_relay_yaml(config: SetupConfig) -> str:
-    return render_mediamtx_yaml(config.relay_config())
+def render_relay_yaml(config: SetupConfig, *, phone_ip: Optional[str] = None) -> str:
+    return render_mediamtx_yaml(config.relay_config(), phone_ip=phone_ip)
 
 
 def write_setup_relay(config: SetupConfig, path: Union[str, Path], force: bool = False) -> Path:
@@ -979,6 +972,24 @@ def verify_setup(
                 data,
             )
         )
+    elif config.tunnel_monitoring and config.tunnel_api_port is not None:
+        expected_paths = [config.stream_key]
+        if config.backup_stream_key is not None:
+            expected_paths.append(config.backup_stream_key)
+        ok, detail, data = _probe_relay_api(config.tunnel_api_port, timeout, expected_paths)
+        if ok:
+            detail = f"{detail} (via local loopback tunnel)"
+        else:
+            detail = f"{detail}. Check that your SSH tunnel is running on 127.0.0.1:{config.tunnel_api_port}."
+        checks.append(
+            _check(
+                "server_availability",
+                "Server availability",
+                "ok" if ok else "failed",
+                detail,
+                data,
+            )
+        )
     else:
         checks.append(
             _check(
@@ -1103,12 +1114,35 @@ def verify_setup(
 # -- diagnostic report ------------------------------------------------------
 
 
+def _shared_host(host: str) -> str:
+    if host in ("127.0.0.1", "::1", "localhost", "0.0.0.0", "::"):
+        return host
+    return "redacted.invalid"
+
+
 def _redacted_config_summary(config: SetupConfig) -> Dict[str, Any]:
     data = config.to_dict()
+    for key in ("advertise_host", "listen_host", "obs_host"):
+        data[key] = _shared_host(data[key])
+    for key in ("live_scene", "brb_scene", "connection_lost_scene", "reconnecting_scene"):
+        data[key] = "***"
     data["stream_key"] = "***"
     data["backup_stream_key"] = "***" if config.backup_stream_key is not None else None
     data["obs_password"] = "***" if config.obs_password else ""
     return data
+
+
+def _shared_verification(report: Mapping[str, Any]) -> Dict[str, Any]:
+    # Probe errors, scene lists and instructions can all contain user input.
+    keys = ("configuration", "server_availability", "ingest_connectivity", "obs_connectivity")
+    checks = [
+        {"key": check["key"], "status": check["status"]}
+        for check in report.get("checks", [])
+        if isinstance(check, Mapping) and check.get("key") in keys
+        and check.get("status") in ("ok", "failed", "skipped")
+    ]
+    status = report.get("status")
+    return {"status": status if status in ("ok", "failed", "partial") else "unknown", "checks": checks}
 
 
 def build_diagnostic_report(
@@ -1120,18 +1154,19 @@ def build_diagnostic_report(
 ) -> Dict[str, Any]:
     """Build a shareable diagnostic report with all secrets removed."""
     timestamp = time.time() if now is None else _finite(now, "now")
+    health_status = (health if health is not None else get_health()).get("status")
     payload: Dict[str, Any] = {
         "version": 1,
         "generated_at": timestamp,
         "streamkit_version": __version__,
         "python_version": platform.python_version(),
-        "platform": platform.platform(),
+        "platform": platform.system(),
         "setup": _redacted_config_summary(config) if config is not None else None,
         "endpoints": redacted_endpoints(config) if config is not None else None,
-        "health": dict(health) if health is not None else get_health(),
-        "verification": dict(verification) if verification is not None else None,
+        "health": {"status": health_status if health_status in ("ok", "failed", "error") else "unknown"},
+        "verification": _shared_verification(verification) if verification is not None else None,
         "notes": [
-            "Stream keys, OBS passwords and other secrets are removed from this report.",
+            "Private hosts, scene names, paths, raw probe details and credentials are omitted.",
             "No connectivity result is included unless setup verification was run explicitly.",
         ],
     }

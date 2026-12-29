@@ -8,8 +8,8 @@
   <title>StreamKit — Broadcast Dashboard</title>
   <meta name="application-name" content="StreamKit Dashboard">
   <meta name="generator" content="streamkit">
-  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="icon" href="favicon.ico" sizes="any">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -63,9 +63,7 @@
   <aside class="sidebar" id="sidebar" aria-label="Main navigation">
     <div class="sidebar-top">
       <button class="brand" type="button" data-page="overview" aria-label="StreamKit overview">
-        <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32"><rect x="1" y="1" width="30" height="30" rx="7" fill="#13233a" stroke="#2b466c"/><path d="M8 21V11l5 4-5 4M15 21V11l5 4-5 4" fill="none" stroke="#5b9dff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="25" cy="9" r="2.4" fill="#35d07f"/></svg>
-        </span>
+        <img class="brand-mark" src="streamkit-logo.svg" width="32" height="32" alt="">
         <span class="brand-text"><strong>StreamKit</strong><span>Broadcast control</span></span>
       </button>
       <button class="icon-btn sidebar-close" id="sidebar-close" type="button" aria-label="Close navigation"><svg class="icon"><use href="#i-x"/></svg></button>
@@ -89,11 +87,13 @@
         <span class="nav-label">Library</span>
         <button class="nav-link" type="button" data-page="overlays"><svg class="icon"><use href="#i-obs"/></svg><span>Overlays</span></button>
         <button class="nav-link" type="button" data-page="recordings"><svg class="icon"><use href="#i-recordings"/></svg><span>Recordings</span></button>
+        <button class="nav-link" type="button" data-page="history"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><span>History</span></button>
         <button class="nav-link" type="button" data-page="plugins"><svg class="icon"><use href="#i-plugins"/></svg><span>Plugins</span></button>
       </div>
       <div class="nav-group">
         <span class="nav-label">System</span>
         <button class="nav-link" type="button" data-page="deploy"><svg class="icon"><use href="#i-deploy"/></svg><span>Deployment</span></button>
+        <button class="nav-link" type="button" data-page="connect"><svg class="icon" aria-hidden="true"><use href="#i-wifi"/></svg><span>Connect</span></button>
         <button class="nav-link" type="button" data-page="diagnostics"><svg class="icon"><use href="#i-diagnostics"/></svg><span>Diagnostics</span></button>
         <button class="nav-link" type="button" data-page="settings"><svg class="icon"><use href="#i-settings"/></svg><span>Settings</span></button>
         <button class="nav-link nav-link-setup" type="button" data-page="setup"><svg class="icon"><use href="#i-setup"/></svg><span>First-run setup</span><span class="nav-dot" id="nav-setup-dot"></span></button>
@@ -268,9 +268,20 @@
 
       <section class="page" id="page-alerts" hidden>
         <div class="page-head"><div><span class="kicker">Monitor</span><h2>Alerts</h2><p class="page-sub">Operational alerts stored by this local StreamKit server. Acknowledging syncs to every client.</p></div><div class="page-actions"><button class="btn btn-secondary" id="alerts-ack-all" type="button">Acknowledge all</button></div></div>
-        <div id="alerts-content"></div>
+        <div class="row alerts-filters" id="alerts-filters">
+          <button class="btn btn-sm btn-primary" type="button" data-alert-filter="all" aria-pressed="true"><span id="alerts-all-label">All alerts</span></button>
+          <button class="btn btn-sm btn-secondary" type="button" data-alert-filter="unread" aria-pressed="false"><span id="alerts-unread-label">Unread</span></button>
+          <span class="meta-chip"><svg class="icon" aria-hidden="true"><use href="#i-alerts"/></svg><span id="alerts-unread-count">Waiting for alerts</span></span>
+          <button class="btn btn-sm btn-secondary" type="button" id="alerts-refresh" data-refresh-state>Refresh alerts</button>
+        </div>
+        <p class="sr-only" id="alerts-announcement" role="status" aria-live="polite" aria-atomic="true"></p>
+        <div id="alerts-content" aria-busy="true"></div>
+        <p class="note-line">Acknowledgement is confirmed by the local server (action <span class="mono">alerts:write</span>) and syncs to all connected clients.</p>
       </section>
 
+      <section class="page" id="page-history" hidden>
+        <div id="history-content"></div>
+      </section>
       <section class="page" id="page-recordings" hidden>
         <div class="page-head"><div><span class="kicker">Library</span><h2>Recordings</h2><p class="page-sub">Local recording storage and controls.</p></div></div>
         <div id="recordings-content"></div>
@@ -287,18 +298,21 @@
           <div class="card">
             <div class="card-body overlay-form">
               <h3>Live connection overlay</h3>
-              <p class="setup-hint">Shows low bitrate and no signal using the same measurements as the dashboard.</p>
+              <p class="setup-hint">Shows a text warning at the bottom center of your video. The background stays transparent.</p>
               <label class="setup-field">Show on stream
                 <select id="connection-overlay-mode"><option value="warnings">Warnings only</option><option value="always">Warnings and live bitrate</option></select>
               </label>
               <label class="setup-field">Preview
                 <select id="connection-overlay-preview-state"><option value="low">Low bitrate</option><option value="offline">No signal</option><option value="good">Healthy signal</option></select>
               </label>
+              <label class="setup-field">Overlay access token <span class="setup-hint">Optional. Use only with an authenticated server started with STREAMKIT_OVERLAY_TOKEN.</span>
+                <input id="connection-overlay-token" type="password" autocomplete="off" spellcheck="false" placeholder="STREAMKIT_OVERLAY_TOKEN">
+              </label>
               <label class="setup-field">Browser Source URL
                 <input id="connection-overlay-url" type="url" readonly>
               </label>
               <button type="button" class="btn btn-primary" id="connection-overlay-copy">Copy URL</button>
-              <p class="setup-hint">In OBS, add a Browser source above your video. Leave Local file off, paste the URL and set the source size to 400 × 100. Keep StreamKit and MediaMTX running on this machine. For a dashboard that requires a token, use a standalone overlay below.</p>
+              <p class="setup-hint">In OBS, add a Browser source above your video. Leave Local file off, paste the URL and match your canvas size (1920 × 1080 for full HD or 1080 × 1920 for portrait). Fit the source to the canvas. Keep StreamKit and MediaMTX running on this machine. For a dashboard that requires a token, start StreamKit with STREAMKIT_OVERLAY_TOKEN and enter the same token above. Use HTTPS or a trusted TLS tunnel for remote access. Standalone overlays below work without a server.</p>
               <p class="setup-hint" id="connection-overlay-status" role="status"></p>
             </div>
           </div>
@@ -317,7 +331,7 @@
                 <input name="text" type="text" maxlength="100" placeholder="Be right back">
               </label>
               <label class="setup-field">Background
-                <select name="background"><option value="dark">Dark fullscreen</option><option value="transparent">Transparent around the card</option></select>
+                <select name="background"><option value="dark">Dark fullscreen</option><option value="transparent">Transparent</option></select>
               </label>
               <label class="setup-field">Canvas
                 <select name="canvas"><option value="landscape">Landscape (1920 × 1080)</option><option value="portrait">Portrait (1080 × 1920)</option></select>
@@ -345,6 +359,72 @@
       <section class="page" id="page-deploy" hidden>
         <div class="page-head"><div><span class="kicker">System</span><h2>Deployment</h2><p class="page-sub">Hybrid topology and registered components. No StreamKit cloud account is required.</p></div><div class="page-actions"><button class="btn btn-secondary" type="button" data-page="setup">Deployment setup</button></div></div>
         <div id="deploy-content"></div>
+      </section>
+
+      <section class="page" id="page-connect" hidden>
+        <div class="page-head">
+          <div><span class="kicker">System</span><h2>StreamKit Connect</h2><p class="page-sub">Connect a phone, plan an SRTLA backup or check an encoder address.</p></div>
+          <div class="row">
+            <label for="connect-scenario">Stream from</label>
+            <select id="connect-scenario">
+              <option value="auto">Auto detect</option>
+              <option value="local">This PC</option>
+              <option value="phone">IRL Pro → OBS</option>
+              <option value="srtla">SRTLA backup</option>
+              <option value="lan">Same Wi-Fi</option>
+              <option value="remote">Mobile data</option>
+            </select>
+            <button type="button" class="btn btn-secondary" id="connect-refresh"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>Recheck</button>
+          </div>
+        </div>
+        <p id="connect-message" role="status"></p>
+        <div id="connect-result"></div>
+        <div id="backup-plan" hidden>
+          <section class="card plan-primary">
+            <div class="card-body">
+              <h3>Can you stream through OBS at home?</h3>
+              <p>Enter sustained speeds in Mbps. For a backup, use the phone speed with the primary link off. Include audio in both stream rates.</p>
+              <div class="form-row">
+                <label class="field">Phone upload<input id="plan-mobile" type="number" inputmode="decimal" min="0" max="100000" step="any" placeholder="Mbps" required></label>
+                <label class="field">Home download<input id="plan-down" type="number" inputmode="decimal" min="0" max="100000" step="any" placeholder="Mbps" required></label>
+                <label class="field">Home upload<input id="plan-up" type="number" inputmode="decimal" min="0" max="100000" step="any" placeholder="Mbps" required></label>
+              </div>
+              <div class="form-row">
+                <label class="field">IRL Pro total (Mbps)<input id="plan-send" type="number" inputmode="decimal" min="0.001" max="100000" step="any" value="4" required></label>
+                <label class="field">OBS total (Mbps)<input id="plan-output" type="number" inputmode="decimal" min="0.001" max="100000" step="any" value="6" required></label>
+              </div>
+              <div id="plan-result" role="status" aria-atomic="true"></div>
+              <p class="note-line">Estimate with 25% spare capacity. No speed test, public IP lookup or automatic switching. SRTLA combines phone links and cannot increase home upload.</p>
+            </div>
+          </section>
+          <div class="connect-modes">
+            <section class="card"><div class="card-body">
+              <h3>Keep your OBS scenes</h3>
+              <p>Send from IRL Pro over SRTLA. Add the separate player link as a Media Source in OBS with Local File off. Use a trusted PC elsewhere if home speeds are too low.</p>
+              <p><a href="https://irl.lols.gg/relays" target="_blank" rel="noopener noreferrer">LOLS Cloud setup ↗</a> offers 20 hours per person each month with Twitch sign-in. Use your own relay key as the stream ID.</p>
+              <label class="field">Public receiver · UDP 5000
+                <select id="plan-host">
+                  <option value="">Select a region</option>
+                  <option value="relay-uk.lols.gg">UK · relay-uk.lols.gg</option>
+                  <option value="relay-sg.lols.gg">Singapore · relay-sg.lols.gg</option>
+                  <option value="relay-au.lols.gg">Australia · relay-au.lols.gg</option>
+                </select>
+              </label>
+              <button type="button" class="btn btn-secondary" id="plan-copy" disabled>Copy host only</button>
+            </div></section>
+            <section class="card"><div class="card-body">
+              <h3>Bypass the home connection</h3>
+              <p>Stream straight from the phone or use an external relay to forward to the platform. Local OBS scenes and alerts stay off air.</p>
+              <p><a href="https://irl.com.de/guide/moblin-irl-pro/" target="_blank" rel="noopener noreferrer">IRL.com.de setup ↗</a> offers free SRTLA under fair use. Choose your own account and enable bonding over independent networks.</p>
+              <p>Their <a href="https://irl.com.de/guide/push-targets-multistream/" target="_blank" rel="noopener noreferrer">direct push ↗</a> stores your platform key. Leave it off during tests. Stop OBS output before enabling it for the same channel.</p>
+            </div></section>
+          </div>
+          <p class="note-line">External providers can see IPs and may access video. Check encryption, limits and retention before use. Never share keys, player links or the local SRT QR. Only the public host and port are shareable.</p>
+        </div>
+        <div class="connect-probe">
+          <div><h3>Public IP check</h3><p class="note-line" id="connect-privacy">Contacts api.ipify.org, then ifconfig.me if needed. These services see the server’s public IP. No stream key is sent.</p></div>
+          <button type="button" class="btn btn-secondary" id="connect-probe" aria-describedby="connect-privacy">Check public IP</button>
+        </div>
       </section>
 
       <section class="page" id="page-diagnostics" hidden>
@@ -397,6 +477,17 @@
                   <input id="setup-backup-key" type="password" autocomplete="off" spellcheck="false" placeholder="Backup stream key (leave blank to keep or generate)" aria-label="Backup stream key">
                   <span class="setup-hint">Failover switches sources when the main source drops. It is not network bonding.</span>
                 </div>
+              </div>
+              <div class="setup-subhead"><strong>Local SSH tunnel monitoring (optional)</strong></div>
+              <div class="setup-grid-2">
+                <div class="setup-field">
+                  <label class="setup-check"><input id="setup-tunnel-monitoring" type="checkbox"> Monitor remote MediaMTX through a local loopback tunnel</label>
+                  <span class="setup-hint">Opt-in for remote relays. StreamKit only connects to 127.0.0.1 and never exposes the MediaMTX API publicly.</span>
+                </div>
+                <label class="setup-field">Local tunnel API port (127.0.0.1)
+                  <input id="setup-tunnel-api-port" type="number" min="1" max="65535" step="1" placeholder="19997">
+                  <span class="setup-hint">Example: <code>ssh -N -L 19997:127.0.0.1:9997 &lt;user&gt;@&lt;relay-host&gt;</code></span>
+                </label>
               </div>
               <div class="setup-subhead"><strong>Connection details</strong> <span class="setup-hint">Use these URLs to send video to MediaMTX. The StreamKit dashboard stays local. Stream keys stay hidden until you reveal or copy them.</span></div>
               <div class="setup-endpoints" id="setup-endpoints"></div>
@@ -521,6 +612,7 @@
   </div>
 </div>
 
+<script src="qrcodegen.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -71,6 +71,10 @@ class ServerHttpTests(unittest.TestCase):
             ("/styles.css", "text/css"),
             ("/app.js", "javascript"),
             ("/favicon.svg", "image/svg+xml"),
+            ("/alert-state-first-use.svg", "image/svg+xml"),
+            ("/alert-state-no-results.svg", "image/svg+xml"),
+            ("/alert-state-loading.svg", "image/svg+xml"),
+            ("/alert-state-recoverable-error.svg", "image/svg+xml"),
         ]
         for path, expected_type in cases:
             with self.subTest(path=path):

@@ -1,6 +1,8 @@
 import base64
 import hashlib
+from http.client import HTTPConnection
 import json
+import queue
 import subprocess
 import sys
 import tempfile
@@ -12,7 +14,15 @@ from pathlib import Path
 
 from streamkit import obs
 from streamkit.ingest import Ingest, mask_ingest, mask_secret, parse_ingest
-from streamkit.presets import PORTRAIT_PRESETS, check_ceiling, recommend_portrait_preset, recommend_preset
+from streamkit.presets import (
+    PORTRAIT_PRESETS,
+    PRESETS,
+    SQUARE_PRESETS,
+    check_ceiling,
+    recommend_portrait_preset,
+    recommend_preset,
+    recommend_square_preset,
+)
 from streamkit.watchdog import StreamWatchdog
 
 
@@ -87,10 +97,35 @@ class TestIngest(unittest.TestCase):
 class TestPresets(unittest.TestCase):
     def test_recommend(self):
         self.assertEqual(recommend_preset(720, 30).name, "720p30")
+        self.assertEqual(recommend_preset(720, 60).name, "720p60")
+        self.assertEqual(recommend_preset(900, 30).name, "900p30")
         self.assertEqual(recommend_preset(1080, 30).name, "1080p30")
         self.assertEqual(recommend_preset(1080, 60).name, "1080p60")
+        self.assertEqual(recommend_preset(1080, 120).name, "1080p120")
+        self.assertEqual(recommend_preset(1440, 30).name, "1440p30")
         self.assertEqual(recommend_preset(1500, 60).name, "2160p60")
         self.assertEqual(recommend_preset(480, 24).total_kbps, 3660)
+
+    def test_builtin_presets_and_bitrates(self):
+        by_name = {preset.name: preset for preset in PRESETS}
+        expected = {
+            "720p30": (1280, 720, 30, 3500),
+            "720p60": (1280, 720, 60, 5000),
+            "900p30": (1600, 900, 30, 4500),
+            "1080p30": (1920, 1080, 30, 5000),
+            "1080p60": (1920, 1080, 60, 7000),
+            "1080p120": (1920, 1080, 120, 12000),
+            "1440p30": (2560, 1440, 30, 8000),
+            "1440p60": (2560, 1440, 60, 12000),
+            "2160p60": (3840, 2160, 60, 24000),
+        }
+        for name, values in expected.items():
+            preset = by_name[name]
+            self.assertEqual((preset.width, preset.height, preset.fps, preset.video_kbps), values)
+            self.assertEqual(preset.audio_kbps, 160)
+            self.assertEqual(preset.total_kbps, values[3] + 160)
+        names = [preset.name for preset in PRESETS]
+        self.assertEqual(names, sorted(names, key=lambda name: (by_name[name].height, by_name[name].fps)))
 
     def test_recommend_rejects_non_positive(self):
         with self.assertRaises(ValueError):
@@ -103,6 +138,27 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
         self.assertIn("headroom", warnings[0])
         self.assertIn("exceeds", check_ceiling(7160, 6000)[0])
+
+    def test_ceiling_headroom_bounds(self):
+        self.assertEqual(check_ceiling(990, 1000, headroom_percent=1), [])
+        self.assertEqual(
+            check_ceiling(991, 1000, headroom_percent=1),
+            ["991 kbps leaves less than 1% headroom under the 1000 kbps ceiling"],
+        )
+        self.assertEqual(check_ceiling(990, 1000, headroom_percent=1.0), [])
+        self.assertEqual(check_ceiling(895, 1000, headroom_percent=10.5), [])
+        self.assertEqual(len(check_ceiling(896, 1000, headroom_percent=10.5)), 1)
+        warnings = check_ceiling(1, 1, headroom_percent=100)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("less than 100% headroom", warnings[0])
+
+    def test_ceiling_rejects_invalid_headroom(self):
+        for value in (0, -1, 101, True, False, float("nan"), float("inf"), float("-inf"), "10", None, 10j):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    check_ceiling(1000, 2000, headroom_percent=value)
+        with self.assertRaises(ValueError):
+            check_ceiling(1000, None, headroom_percent=0)
 
 
 class TestObs(unittest.TestCase):
@@ -146,6 +202,46 @@ class TestObs(unittest.TestCase):
 
 
 class TestWatchdog(unittest.TestCase):
+    def test_silence_uses_arrival_clock_and_recovers_on_heartbeat_timestamps(self):
+        dog = StreamWatchdog(recover_after_s=3, silence_timeout_s=2)
+        self.assertIsNone(dog.check_silence(100))
+        dog.update(1_000, True, arrival_time=100)
+        self.assertIsNone(dog.check_silence(101.9))
+        self.assertEqual(dog.check_silence(102), "show_brb")
+        self.assertIsNone(dog.check_silence(103))
+        self.assertIsNone(dog.update(1_010, True, arrival_time=103))
+        self.assertEqual(dog.update(1_013, True, arrival_time=104), "hide_brb")
+        self.assertEqual(dog.check_silence(106), "show_brb")
+
+    def test_silence_interrupts_recovery(self):
+        dog = StreamWatchdog(recover_after_s=3, silence_timeout_s=2)
+        dog.update(0, True)
+        self.assertEqual(dog.check_silence(2), "show_brb")
+        dog.update(3, True)
+        self.assertIsNone(dog.check_silence(5))
+        self.assertIsNone(dog.update(6, True))
+        self.assertIsNone(dog.update(7, True))
+        self.assertIsNone(dog.update(8, True))
+        self.assertEqual(dog.update(9, True), "hide_brb")
+
+    def test_silence_timeout_and_arrival_validation(self):
+        for bad in (0, -1, float("nan"), float("inf")):
+            with self.subTest(timeout=bad), self.assertRaisesRegex(ValueError, "silence timeout"):
+                StreamWatchdog(silence_timeout_s=bad)
+        dog = StreamWatchdog(silence_timeout_s=1)
+        dog.update(10, True, arrival_time=2)
+        with self.assertRaisesRegex(ValueError, "arrival time must not go backwards"):
+            dog.update(11, True, arrival_time=1)
+        with self.assertRaisesRegex(ValueError, "timestamp.*go backwards"):
+            dog.update(9, True, arrival_time=3)
+        with self.assertRaisesRegex(ValueError, "arrival time must be a finite number"):
+            dog.check_silence(float("inf"))
+        self.assertEqual(dog.check_silence(3), "show_brb")
+        with self.assertRaisesRegex(ValueError, "arrival time must not go backwards"):
+            dog.update(11, True, arrival_time=2.5)
+        with self.assertRaisesRegex(ValueError, "arrival time must not go backwards"):
+            dog.check_silence(2.5)
+
     def test_shows_brb_after_drop_delay_and_recovers(self):
         w = StreamWatchdog(drop_after_s=5, recover_after_s=3)
         self.assertIsNone(w.update(0, True))
@@ -208,12 +304,16 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(json.loads(masked.stdout), expected)
 
     def test_overlay_renders_three_offline_presets(self):
-        presets = {"brb": "Be right back", "offline": "Stream offline", "lowbitrate": "Signal is unstable"}
+        presets = {"brb": "Be right back", "offline": "Stream offline", "lowbitrate": "Low Bitrate"}
         for kind, headline in presets.items():
             with self.subTest(kind=kind):
                 result = self.run_cli("overlay", kind)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"<h1>{headline}</h1>", result.stdout)
+                if kind == "lowbitrate":
+                    self.assertIn("background: transparent", result.stdout)
+                    self.assertIn("bottom: 7.5%", result.stdout)
+                    self.assertNotIn("<main>", result.stdout)
                 for external in ("http://", "https://", "<script", "url("):
                     self.assertNotIn(external, result.stdout)
 
@@ -252,6 +352,17 @@ class TestCli(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(json.loads(res.stdout)["name"], "1080p60")
         self.assertEqual(len(json.loads(res.stdout)["warnings"]), 1)
+        res = self.run_cli("presets", "720", "60")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["name"], "720p60")
+        res = self.run_cli("presets", "1080", "120")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["name"], "1080p120")
+        res = self.run_cli("presets", "1080", "30", "--square")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["name"], "1080p30-square")
+        res = self.run_cli("presets", "1080", "30", "--portrait", "--square")
+        self.assertEqual(res.returncode, 2)
         res = self.run_cli("parse", "not a url")
         self.assertEqual(res.returncode, 2)
         self.assertIn("error:", res.stderr)
@@ -271,6 +382,49 @@ class TestCli(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout, "")
 
+    def test_watchdog_live_silence_and_recovery(self):
+        command = [
+            sys.executable, "-m", "streamkit", "watchdog",
+            "--silence-timeout", "0.5", "--recover-after", "3",
+        ]
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        ) as process:
+            actions = queue.Queue()
+
+            def read_actions():
+                for line in process.stdout:
+                    actions.put(line.strip())
+
+            reader = threading.Thread(target=read_actions, daemon=True)
+            reader.start()
+            try:
+                # The input stays open, and the record timestamps never advance
+                # until after the arrival timer has already produced a BRB.
+                process.stdin.write("1000 ok\n\n")
+                process.stdin.flush()
+                self.assertEqual(actions.get(timeout=10), "show_brb")
+                process.stdin.write("1001 ok\n1004 ok\n")
+                process.stdin.flush()
+                self.assertEqual(actions.get(timeout=10), "hide_brb")
+                process.stdin.close()
+                self.assertEqual(process.wait(timeout=10), 0, process.stderr.read())
+                reader.join(timeout=10)
+                self.assertFalse(reader.is_alive())
+                self.assertTrue(actions.empty())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def test_watchdog_silence_mode_does_not_treat_eof_as_a_drop(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "streamkit", "watchdog", "--silence-timeout", "600"],
+            input="0 ok\n1 fail\n", capture_output=True, text=True, timeout=10, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+
     def test_watchdog_malformed_input_and_bad_flags(self):
         bad_inputs = [
             "only_one_field\n",
@@ -285,7 +439,7 @@ class TestCli(unittest.TestCase):
                 res = self.run_cli("watchdog", stdin=text)
                 self.assertEqual(res.returncode, 2)
                 self.assertIn("error:", res.stderr)
-        for flag in ("--drop-after", "--recover-after"):
+        for flag in ("--drop-after", "--recover-after", "--silence-timeout"):
             for value in ("0", "-1", "nan", "inf"):
                 with self.subTest(flag=flag, value=value):
                     res = self.run_cli("watchdog", flag, value, stdin="0 ok\n")
@@ -315,6 +469,67 @@ class TestCli(unittest.TestCase):
 
 
 class TestDashboard(unittest.TestCase):
+    def test_dashboard_host_policy_applies_before_routing(self):
+        from streamkit.server import create_server
+
+        server = create_server("127.0.0.1", 0, allowed_hosts=["dashboard.example"])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for hosts, method, path, status in (
+                (["localhost:8765"], "GET", "/", 200),
+                (["Dashboard.Example."], "GET", "/", 200),
+                (["unlisted.invalid"], "GET", "/app.js", 421),
+                (["unlisted.invalid"], "HEAD", "/", 421),
+                (["unlisted.invalid"], "POST", "/api/shutdown", 421),
+                (["localhost", "dashboard.example"], "GET", "/", 400),
+                ([], "GET", "/", 400),
+                (["localhost:65536"], "GET", "/", 400),
+                (["localhost"], "GET", "http://unlisted.invalid/", 400),
+                (["[::1]:8765"], "GET", "/", 200),
+            ):
+                with self.subTest(hosts=hosts, method=method, path=path):
+                    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                    try:
+                        connection.putrequest(method, path, skip_host=True)
+                        for host in hosts:
+                            connection.putheader("Host", host)
+                        if method == "POST":
+                            connection.putheader("X-Streamkit-Action", "shutdown")
+                            connection.putheader("Content-Length", "0")
+                        connection.endheaders()
+                        with connection.getresponse() as response:
+                            self.assertEqual(response.status, status)
+                            response.read()
+                    finally:
+                        connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_dashboard_serves_ipv6_loopback(self):
+        from streamkit.server import create_server
+
+        try:
+            server = create_server("::1", 0)
+        except OSError as exc:
+            self.skipTest(f"IPv6 loopback unavailable: {exc}")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = HTTPConnection("::1", server.server_port, timeout=5)
+            try:
+                connection.request("GET", "/")
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_web_assets_exist(self):
         web = Path(obs.__file__).resolve().parent / "web"
         for name in ("index.html", "styles.css", "app.js", "favicon.svg", "favicon.ico"):
@@ -338,6 +553,14 @@ class TestDashboard(unittest.TestCase):
         js = (web / "app.js").read_text(encoding="utf-8")
         for token in ("handleShortcutKeydown", "isEditableTarget", "shortcuts-dialog", 'key === "?"'):
             self.assertIn(token, js)
+
+    def test_setup_phone_layout_hides_dock_and_scrolls_error_into_view(self):
+        web = Path(obs.__file__).resolve().parent / "web"
+        css = (web / "styles.css").read_text(encoding="utf-8")
+        js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn("body:has(#page-setup:not([hidden])) .mobile-dock", css)
+        self.assertRegex(css, r"\.setup-error\s*\{[^}]*scroll-margin-block-start:\s*60px")
+        self.assertIn('el.scrollIntoView({ block: "nearest" });', js)
 
     def test_server_serves_dashboard_and_shutdown(self):
         from streamkit.server import WEB_DIR, create_server
@@ -398,6 +621,137 @@ class TestPortraitPresets(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
         self.assertEqual(data["name"], "1080p30-portrait")
+
+
+class TestSquarePresets(unittest.TestCase):
+    def test_presets_are_square(self):
+        for preset in SQUARE_PRESETS:
+            self.assertEqual(preset.width, 1080)
+            self.assertEqual(preset.height, 1080)
+
+    def test_recommend_30(self):
+        preset = recommend_square_preset(30)
+        self.assertEqual(preset.name, "1080p30-square")
+        self.assertEqual(preset.video_kbps, 4000)
+
+    def test_recommend_60(self):
+        preset = recommend_square_preset(60)
+        self.assertEqual(preset.name, "1080p60-square")
+        self.assertEqual(preset.video_kbps, 6000)
+
+    def test_reject_non_positive(self):
+        with self.assertRaises(ValueError):
+            recommend_square_preset(0)
+
+    def test_cli_square(self):
+        res = TestCli().run_cli("presets", "1080", "60", "--square")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["name"], "1080p60-square")
+        self.assertEqual(data["width"], 1080)
+        self.assertEqual(data["height"], 1080)
+
+
+class BatchCliTests(unittest.TestCase):
+    def run_cli(self, *args, stdin=None):
+        return subprocess.run(
+            [sys.executable, "-m", "streamkit", *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_parse_batch_file_skips_blanks_and_masks_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "urls.txt"
+            path.write_text(
+                "rtmp://live.example.com/live/supersecretkey\n"
+                "\n"
+                "not a url\n"
+                "srt://gw.example.com:6000?streamid=publish%2Fprivate&latency=150\n",
+                encoding="utf-8",
+            )
+            result = self.run_cli("parse", "--batch", str(path))
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        entries = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([entry["line"] for entry in entries], [1, 3, 4])
+        self.assertEqual([entry["ok"] for entry in entries], [True, False, True])
+        self.assertEqual(entries[0]["data"]["host"], "live.example.com")
+        self.assertEqual(entries[0]["data"]["target"], "live/**********tkey")
+        self.assertEqual(entries[2]["data"]["target"], "***********vate")
+        self.assertEqual(entries[2]["data"]["latency_ms"], 150)
+        self.assertEqual(entries[1]["error"], "invalid ingest URL")
+        self.assertNotIn("supersecret", result.stdout + result.stderr)
+        self.assertNotIn("publish/private", result.stdout + result.stderr)
+        self.assertIn("batch: 2 ok, 1 failed", result.stderr)
+
+    def test_batch_errors_do_not_echo_invalid_line_details(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "urls.txt"
+            path.write_text(
+                "rtmp://example.org:privateport/live/key\n"
+                "srt://example.org?mode=private-value\n",
+                encoding="utf-8",
+            )
+            result = self.run_cli("parse", "--batch", str(path))
+
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("private", result.stdout + result.stderr)
+        entries = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([entry["error"] for entry in entries], ["invalid ingest URL", "invalid ingest URL"])
+
+    def test_mask_batch_from_stdin_returns_masked_urls(self):
+        urls = (
+            "rtmp://live.example.com/live/topsecretkey\n"
+            "\n"
+            "srt://gw.example.com:6000?streamid=abc12345&passphrase=hunter2hunter2\n"
+        )
+        result = self.run_cli("mask", "--batch", "-", stdin=urls)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        entries = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([(entry["line"], entry["ok"]) for entry in entries], [(1, True), (3, True)])
+        self.assertTrue(entries[0]["masked"].startswith("rtmp://live.example.com/live/"))
+        self.assertTrue(entries[1]["masked"].startswith("srt://gw.example.com:6000?"))
+        self.assertNotIn("topsecret", result.stdout + result.stderr)
+        self.assertNotIn("abc12345", result.stdout + result.stderr)
+        self.assertNotIn("hunter2", result.stdout + result.stderr)
+
+    def test_batch_all_valid_exits_zero_and_parse_mask_flag_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "urls.txt"
+            path.write_text("rtmp://live.example.com/live/key12345\n", encoding="utf-8")
+            plain = self.run_cli("parse", "--batch", str(path))
+            flagged = self.run_cli("parse", "--mask", "--batch", str(path))
+
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertEqual(flagged.returncode, 0, flagged.stderr)
+        self.assertEqual(plain.stdout, flagged.stdout)
+        self.assertNotIn("key12345", plain.stdout)
+
+    def test_batch_missing_file_and_argument_errors_exit_2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing.txt"
+            result = self.run_cli("parse", "--batch", str(missing))
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("cannot read batch input", result.stderr)
+
+        both = self.run_cli("parse", "rtmp://live.example.com/live/key", "--batch", "-")
+        self.assertEqual(both.returncode, 2)
+        self.assertIn("provide an ingest URL or --batch FILE", both.stderr)
+        for command in ("parse", "mask"):
+            neither = self.run_cli(command)
+            self.assertEqual(neither.returncode, 2)
+            self.assertIn("provide an ingest URL or --batch FILE", neither.stderr)
+
+    def test_single_url_output_is_unchanged(self):
+        result = self.run_cli("parse", "rtmp://live.example.com/live/key12345")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("key12345", result.stdout)
+        self.assertEqual(result.stderr, "")
 
 
 if __name__ == "__main__":

@@ -170,9 +170,16 @@ def _validate_prefs(data: Any) -> Dict[str, Any]:
     return prefs
 
 
-def _unavailable_monitoring(note: str, *, api_url: Optional[str] = None, error_code: Optional[str] = None) -> Dict[str, Any]:
+def _unavailable_monitoring(
+    note: str,
+    *,
+    api_url: Optional[str] = None,
+    error_code: Optional[str] = None,
+    source: str = "MediaMTX API",
+) -> Dict[str, Any]:
     return {
         "status": "unavailable",
+        "source": source,
         "note": note,
         "api_url": api_url,
         "paths": [],
@@ -190,22 +197,39 @@ def _unavailable_monitoring(note: str, *, api_url: Optional[str] = None, error_c
 
 
 class RelayMonitor:
-    """Read real MediaMTX path/byte counters from the local relay API."""
+    """Read real MediaMTX path/byte counters from the local relay API or a local loopback tunnel."""
 
     def __init__(self, *, timeout: float = 0.8) -> None:
         self.timeout = timeout
         self._previous: Dict[str, Tuple[float, int, int]] = {}
+        self._active_target: Optional[Tuple[bool, int]] = None
 
     def probe(self, config: Optional[SetupConfig], now: float) -> Dict[str, Any]:
         if config is None:
+            self._previous.clear()
+            self._active_target = None
             return _unavailable_monitoring("Complete setup to connect MediaMTX monitoring.")
-        api_url = f"http://127.0.0.1:{config.api_port}/v3/paths/list"
-        if config.deployment != "local":
+
+        via_tunnel = bool(config.deployment != "local" and config.tunnel_monitoring and config.tunnel_api_port is not None)
+        port = config.tunnel_api_port if via_tunnel else config.api_port
+        source = "Local SSH tunnel" if via_tunnel else "MediaMTX API"
+        api_url = f"http://127.0.0.1:{port}/v3/paths/list"
+
+        if config.deployment != "local" and not via_tunnel:
+            self._previous.clear()
+            self._active_target = None
             return _unavailable_monitoring(
-                "This dashboard runs at a different location than the relay. The MediaMTX API listens on loopback on the relay host.",
+                "This dashboard runs at a different location than the relay. The MediaMTX API listens on loopback on the relay host. Enable local tunnel monitoring if you forward that API port over SSH.",
                 api_url=api_url,
                 error_code="remote_relay",
+                source=source,
             )
+
+        target = (via_tunnel, int(port))
+        if self._active_target != target:
+            self._previous.clear()
+            self._active_target = target
+
         try:
             request = urllib.request.Request(api_url, headers={"Accept": "application/json"})
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
@@ -213,10 +237,18 @@ class RelayMonitor:
             paths = parse_mediamtx_paths(payload)
         except (urllib.error.URLError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             self._previous.clear()
+            if via_tunnel:
+                return _unavailable_monitoring(
+                    f"Cannot reach the MediaMTX API through the local tunnel at {api_url}: {exc}. Check that your SSH tunnel is running and forwarding to loopback port {port}.",
+                    api_url=api_url,
+                    error_code="tunnel_unreachable",
+                    source=source,
+                )
             return _unavailable_monitoring(
                 f"Cannot reach the MediaMTX API at {api_url}: {exc}",
                 api_url=api_url,
                 error_code="api_unreachable",
+                source=source,
             )
 
         for name in self._previous.keys() - paths.keys():
@@ -289,14 +321,23 @@ class RelayMonitor:
                 active_ingest = config.preferred_protocol.upper()
 
         if active is not None:
-            note = "Measured from the local MediaMTX API."
+            note = "Measured from the MediaMTX API via local SSH tunnel." if via_tunnel else "Measured from the local MediaMTX API."
         elif paths:
-            note = "MediaMTX API is reachable, but no configured ingest path is publishing."
+            note = (
+                "MediaMTX API is reachable via local SSH tunnel, but no configured ingest path is publishing."
+                if via_tunnel
+                else "MediaMTX API is reachable, but no configured ingest path is publishing."
+            )
         else:
-            note = "MediaMTX API is reachable, but it reports no paths."
+            note = (
+                "MediaMTX API is reachable via local SSH tunnel, but it reports no paths."
+                if via_tunnel
+                else "MediaMTX API is reachable, but it reports no paths."
+            )
 
         return {
             "status": "measured",
+            "source": source,
             "note": note,
             "api_url": api_url,
             "paths": rows,
@@ -586,7 +627,7 @@ class DashboardState:
                 "status": "unavailable",
                 "status_label": "Status unavailable",
                 "measured": False,
-                "source": "MediaMTX API",
+                "source": monitoring.get("source") or "MediaMTX API",
                 "note": monitoring.get("note") or "No measured data is available.",
                 "bitrate_kbps": None,
                 "outgoing_bitrate_kbps": None,
@@ -614,7 +655,7 @@ class DashboardState:
             "status": status,
             "status_label": label,
             "measured": True,
-            "source": "MediaMTX API",
+            "source": monitoring.get("source") or "MediaMTX API",
             "note": monitoring.get("note") or "",
             "bitrate_kbps": monitoring.get("bitrate_kbps"),
             "outgoing_bitrate_kbps": monitoring.get("outgoing_bitrate_kbps"),

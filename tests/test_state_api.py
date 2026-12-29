@@ -187,6 +187,125 @@ class StateApiTests(unittest.TestCase):
         headers["Authorization"] = "Bearer synthetic-dashboard-token"
         self.assertEqual(self.request_json(url, headers=headers)[0], 200)
 
+    def test_overlay_token_allows_only_read_only_status_when_dashboard_auth_enabled(self):
+        dashboard_token = "synthetic-dashboard-token"
+        overlay_token = "synthetic-overlay-token-123456"
+        self.setup_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "deployment": "local",
+                    "stream_key": "overlay-secret-stream-key",
+                    "obs_password": "overlay-obs-secret",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def measured(config, now):
+            result = monitor_result(config, now)
+            result.update(
+                status="measured", primary_ready=True, bitrate_kbps=649.5,
+                note="internal relay address and identifiers",
+                quality={"status": "low", "label": "Low bitrate", "basis": "raw path details"},
+            )
+            return result
+
+        server, base = self.start_server(
+            auth_token=dashboard_token,
+            overlay_token=overlay_token,
+            monitor_probe=measured,
+        )
+        server.state_service.poll_monitoring(now=time.time())
+        url = base + "/api/overlay/connection"
+        overlay_headers = {
+            "X-Streamkit-Action": "overlay:status",
+            "X-Streamkit-Overlay-Token": overlay_token,
+        }
+        self.assertEqual(
+            self.request_json(url, headers=overlay_headers),
+            (200, {"status": "low", "bitrate_kbps": 649.5}),
+        )
+
+        for headers in (
+            {"X-Streamkit-Action": "overlay:status"},
+            {"X-Streamkit-Action": "overlay:status", "X-Streamkit-Overlay-Token": "wrong-overlay-token-123456"},
+        ):
+            status, payload = self.request_json(url, headers=headers)
+            self.assertEqual(status, 401)
+            self.assertEqual(payload, {"error": "Authentication required", "auth_required": True})
+
+        status, _ = self.request_json(url, headers={"X-Streamkit-Overlay-Token": overlay_token})
+        self.assertEqual(status, 403)
+
+        status, _ = self.request_json(
+            url,
+            headers={"X-Streamkit-Action": "overlay:status", "Authorization": f"Bearer {dashboard_token}"},
+        )
+        self.assertEqual(status, 200)
+
+        for path in ("/api/state", "/api/events", "/api/health", "/api/setup", "/api/alerts", "/api/servers"):
+            status, payload = self.request_json(
+                base + path,
+                headers={"X-Streamkit-Overlay-Token": overlay_token},
+            )
+            self.assertEqual(status, 401, path)
+            self.assertEqual(payload, {"error": "Authentication required", "auth_required": True})
+
+        command = {"type": "automation.set", "payload": {"manual_override": "brb"}, "expected_revision": 0}
+        status, _ = self.request_json(
+            base + "/api/state/command",
+            method="POST",
+            body=command,
+            headers={"X-Streamkit-Action": "state:write", "X-Streamkit-Overlay-Token": overlay_token},
+        )
+        self.assertEqual(status, 401)
+        status, _ = self.request_json(
+            base + "/api/overlay",
+            method="POST",
+            body={"kind": "brb"},
+            headers={"X-Streamkit-Action": "overlay:render", "X-Streamkit-Overlay-Token": overlay_token},
+        )
+        self.assertEqual(status, 401)
+
+        server.state_service.poll_monitoring(now=time.time())
+        status, payload = self.request_json(url, headers=overlay_headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(payload), {"status", "bitrate_kbps"})
+        serialized = json.dumps(payload)
+        for secret in (dashboard_token, overlay_token, "overlay-secret-stream-key", "overlay-obs-secret"):
+            self.assertNotIn(secret, serialized)
+
+    def test_overlay_access_is_disabled_without_overlay_token(self):
+        server, base = self.start_server(auth_token="synthetic-dashboard-token")
+        server.state_service.poll_monitoring(now=time.time())
+        url = base + "/api/overlay/connection"
+        status, payload = self.request_json(
+            url,
+            headers={
+                "X-Streamkit-Action": "overlay:status",
+                "X-Streamkit-Overlay-Token": "synthetic-overlay-token-123456",
+            },
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(payload, {"error": "Authentication required", "auth_required": True})
+        status, _ = self.request_json(
+            url,
+            headers={"X-Streamkit-Action": "overlay:status", "Authorization": "Bearer synthetic-dashboard-token"},
+        )
+        self.assertEqual(status, 200)
+
+    def test_overlay_client_reads_token_from_fragment_and_sends_restricted_header(self):
+        web = Path(__file__).resolve().parents[1] / "streamkit" / "web"
+        overlay_js = (web / "connection-overlay.js").read_text(encoding="utf-8")
+        overlay_html = (web / "connection-overlay.html").read_text(encoding="utf-8")
+        app_js = (web / "app.js").read_text(encoding="utf-8")
+        self.assertIn("location.hash", overlay_js)
+        self.assertNotIn('params.get("token")', overlay_js)
+        self.assertIn("X-Streamkit-Overlay-Token", overlay_js)
+        self.assertIn('url.hash = "token="', app_js)
+        self.assertIn('name="referrer" content="no-referrer"', overlay_html)
+
     def test_snapshot_command_conflict_and_idempotency(self):
         self.setup_path.write_text(
             json.dumps(
@@ -459,6 +578,28 @@ class StateApiTests(unittest.TestCase):
         self.assertEqual(payload["monitoring"]["status"], "unavailable")
         self.assertEqual(payload["stream"]["status"], "unavailable")
 
+    def test_cli_validates_overlay_token(self):
+        with mock.patch.dict(os.environ, {"STREAMKIT_OVERLAY_TOKEN": "short"}, clear=True):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["--host", "127.0.0.1", "--port", "0"])
+            self.assertEqual(code, 2)
+            self.assertIn("STREAMKIT_OVERLAY_TOKEN", stderr.getvalue())
+            self.assertIn("at least 16", stderr.getvalue())
+
+        token = "same-token-1234567890"
+        with mock.patch.dict(
+            os.environ,
+            {"STREAMKIT_DASHBOARD_TOKEN": token, "STREAMKIT_OVERLAY_TOKEN": token},
+            clear=True,
+        ):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = main(["--host", "127.0.0.1", "--port", "0"])
+            self.assertEqual(code, 2)
+            self.assertIn("must differ", stderr.getvalue())
+            self.assertNotIn(token, stderr.getvalue())
+
     def test_cli_refuses_unsafe_remote_configuration(self):
         env = dict(os.environ)
         env.pop("STREAMKIT_DASHBOARD_TOKEN", None)
@@ -483,6 +624,85 @@ class StateApiTests(unittest.TestCase):
                 code = main(["--host", "127.0.0.1", "--port", "0", "--tls-cert", "cert.pem"])
             self.assertEqual(code, 2)
             self.assertIn("--tls-cert and --tls-key", stderr.getvalue())
+
+    def test_tunnel_monitoring_live_low_dropped_recovered_and_disconnected_reach_dashboard_and_overlay(self):
+        from test_state import FakeMediaMTXApi
+
+        with FakeMediaMTXApi() as stub:
+            cfg = SetupConfig(
+                deployment="vps",
+                advertise_host="secret-vps.internal.example",
+                stream_key="tunnel-stream-secret",
+                tunnel_monitoring=True,
+                tunnel_api_port=stub.port,
+                low_bitrate_kbps=1000.0,
+            )
+            SetupStore(self.setup_path).save(cfg)
+            server, base = self.start_server(monitor_probe=None)
+            overlay_headers = {"X-Streamkit-Action": "overlay:status"}
+
+            # 1. Live (above threshold): 250,000 bytes/s = 2000 kbps
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": True, "bytesReceived": 100_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=10.0):
+                server.state_service.poll_monitoring(now=time.time())
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": True, "bytesReceived": 350_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=11.0):
+                server.state_service.poll_monitoring(now=time.time())
+
+            status, snap = self.request_json(base + "/api/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(snap["stream"]["source"], "Local SSH tunnel")
+            self.assertEqual(snap["stream"]["status"], "live")
+            self.assertEqual(snap["stream"]["quality"]["status"], "stable")
+            self.assertEqual(snap["stream"]["bitrate_kbps"], 2000.0)
+            status, overlay = self.request_json(base + "/api/overlay/connection", headers=overlay_headers)
+            self.assertEqual(status, 200)
+            self.assertEqual(overlay, {"status": "stable", "bitrate_kbps": 2000.0})
+
+            # 2. Low (below 1000 kbps): 50,000 bytes/s = 400 kbps
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": True, "bytesReceived": 400_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=12.0):
+                server.state_service.poll_monitoring(now=time.time())
+            _, snap = self.request_json(base + "/api/state")
+            self.assertEqual(snap["stream"]["quality"]["status"], "low")
+            _, overlay = self.request_json(base + "/api/overlay/connection", headers=overlay_headers)
+            self.assertEqual(overlay, {"status": "low", "bitrate_kbps": 400.0})
+
+            # 3. Dropped (ready: False)
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": False, "bytesReceived": 400_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=13.0):
+                server.state_service.poll_monitoring(now=time.time())
+            _, snap = self.request_json(base + "/api/state")
+            self.assertEqual(snap["stream"]["status"], "offline")
+            self.assertIsNone(snap["stream"]["bitrate_kbps"])
+            _, overlay = self.request_json(base + "/api/overlay/connection", headers=overlay_headers)
+            self.assertEqual(overlay, {"status": "offline", "bitrate_kbps": None})
+
+            # 4. Recovered (fresh samples -> measuring -> stable)
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": True, "bytesReceived": 500_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=14.0):
+                server.state_service.poll_monitoring(now=time.time())
+            stub.payload = {"items": [{"name": "tunnel-stream-secret", "ready": True, "bytesReceived": 750_000, "bytesSent": 0}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=15.0):
+                server.state_service.poll_monitoring(now=time.time())
+            _, snap = self.request_json(base + "/api/state")
+            self.assertEqual(snap["stream"]["status"], "live")
+            self.assertEqual(snap["stream"]["quality"]["status"], "stable")
+            self.assertEqual(snap["stream"]["bitrate_kbps"], 2000.0)
+            _, overlay = self.request_json(base + "/api/overlay/connection", headers=overlay_headers)
+            self.assertEqual(overlay, {"status": "stable", "bitrate_kbps": 2000.0})
+
+            # 5. Tunnel disconnected -> clears stale rates and exposes unavailable state
+            stub.fail = True
+            server.state_service.poll_monitoring(now=time.time())
+            _, snap = self.request_json(base + "/api/state")
+            self.assertEqual(snap["monitoring"]["status"], "unavailable")
+            self.assertEqual(snap["monitoring"]["error_code"], "tunnel_unreachable")
+            self.assertEqual(snap["stream"]["source"], "Local SSH tunnel")
+            self.assertIsNone(snap["stream"]["bitrate_kbps"])
+            self.assertNotIn("tunnel-stream-secret", json.dumps(snap))
+            _, overlay = self.request_json(base + "/api/overlay/connection", headers=overlay_headers)
+            self.assertEqual(overlay, {"status": "unavailable", "bitrate_kbps": None})
 
 
 if __name__ == "__main__":

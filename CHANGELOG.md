@@ -4,12 +4,62 @@ All notable changes to streamkit are listed here. The format follows [Keep a Cha
 
 ## [Unreleased]
 
-- Add an offline `diagnose` command for checking installed modules and dashboard assets before setup (#53).
-- Preview and download standalone OBS Browser Source overlays from the dashboard or CLI (#7).
-- Add a live OBS Browser Source for automatic low-bitrate and no-signal warnings from local MediaMTX measurements.
-- Add `parse --mask` for structured output with a masked target and redacted validation errors (#37).
-- Restore Python 3.9 source installation and verify packaged web assets in Linux CI.
-- Exclude automatic table refreshes from contributor totals.
+### Added
+
+- IRL Pro setup for local OBS with a restricted relay profile, offline SRT QR and separate local playback URL. Shareable diagnostics and setup exports redact hosts, paths and scene names.
+
+- The Connect dashboard shows five connection modes and lets you copy an encoder URL without displaying the stream key. Checking your public IP requires a separate click.
+
+- The browser demo includes session history. Packaging tests exercise installed distributions, and the relay integration matrix now covers FFmpeg over RTMP and SRT.
+- The watchdog detects stalled heartbeats.
+
+- StreamKit Connect (`streamkit.connect`, `streamkit connect`, `GET /api/connect`): detects local IPv4/IPv6 addresses, optional public IP and CGNAT hints, installed tools and local port availability; evaluates local, LAN, direct, VPN and self-hosted relay modes with honest status and next steps; generates masked SRT/RTMP encoder URLs and rejects loopback hosts for remote modes. Public IP lookup is opt-in; no router, firewall or VPN settings are changed.
+- Managed MediaMTX (`streamkit.mediamtx_manager`, `streamkit manage install|configure|start|stop|status`): downloads the official release, verifies the pinned SHA-256 checksum or the release `checksums.sha256`, extracts only the executable, writes the relay YAML from saved setup and starts/stops the process with a private PID file. Foreign PIDs are never stopped.
+- Guide `docs/guides/streamkit-connect.md` and the issue backlog for the StreamKit Remote Streaming milestone in `docs/planning/streamkit-remote-streaming.md`.
+
+### Changed
+
+- OBS connection warnings appear as bottom-centered text on a transparent background.
+
+### Fixed
+
+- Desktop launcher no longer binds or opens a dashboard port owned by another application (for example OSSForge on 8765): ports are checked exclusively (SO_EXCLUSIVEADDRUSE on Windows), `allow_reuse_address` is disabled on Windows, and the browser opens only after `GET /api/health` returns the matching `service` and per-process `instance_id`. `/api/health` now includes `service` and `instance_id`.
+
+## [1.0.0] - 2026-12-28
+
+First stable release (git tag `v1.0.0`, package version `1.0.0`). See [docs/releases/v1.0.0.md](docs/releases/v1.0.0.md) for download instructions, verified checks and known limitations.
+
+### Added
+
+- Offline `streamkit diagnose` command for checking installed modules and dashboard assets before setup (#53).
+- Preview and download standalone OBS Browser Source overlays from the dashboard or CLI (`streamkit overlay`) for BRB, offline and low-bitrate messages (#7).
+- Live OBS Browser Source connection warnings from local MediaMTX measurements, with opt-in read-only `STREAMKIT_OVERLAY_TOKEN` access for authenticated dashboards (#168, #195).
+- `streamkit parse --mask` JSON output with a masked target and redacted validation errors (#37).
+- Square 1080 × 1080 presets, additional landscape presets and `headroom_percent` validation (#74).
+- `streamkit brb --text-source` for choosing an alternate OBS text source ID (#162).
+- Static GitHub Pages project site and an interactive browser demo that uses the real dashboard interface with synthetic data (#143, #213).
+- Read-only MediaMTX monitoring through an opt-in local SSH tunnel and a CLI for inspecting MediaMTX v3 paths and connections (#217, #223).
+- Read-only dashboard History backed by the local SQLite store (#219).
+- Optional portable OBS setup on Windows, an offline Twitch IRC parser, and JSON Lines batch input for `parse` and `mask` (#221, #225, #227).
+- Offline guides for the CLI reference, accessibility, FAQ, support, troubleshooting, OBS import verification, review and contributor onboarding.
+
+### Changed
+
+- Adopt the Handoff logo and publish the brand kit and original designs by @umarcodes (#174, #229, #231).
+- Dashboard first-run setup stays usable at phone widths, and the Alerts page uses the shared empty-state design kit (#190, #194).
+- Release workflow validates the exact artifact manifest before writing checksums (#150).
+- Claim reminders and inactive claim release are automated, and contributor/review triage paths are documented (#146, #199).
+
+### Fixed
+
+- Restrict dashboard HTTP request hosts. Custom proxy hosts can be allowed explicitly with `--allowed-host` (#28).
+- BRB scene collection input rejects blank, duplicate and colliding scene and source names (#157, #165).
+- Setup API validates `deployment` and `source` types before checking allowed values (#204, #207).
+- Server registry API validates payload field types and corrupt stores, returns JSON errors and saves atomically (#205, #209).
+- Relay bitrate sampling resets when a monitored path disappears (#176, #178).
+- Dashboard connection-token dialog and first-run navigation fixes (#182, #186).
+- Restored Python 3.9 source installation and verified packaged web assets in Linux CI.
+- Excluded automatic contributor table refreshes from contributor totals.
 
 ## [0.3.0-alpha] - 2026-12-26
 
@@ -113,7 +163,8 @@ First public prerelease (git tag `v0.1.0-alpha`). See [docs/releases/v0.1.0-alph
 
 See [docs/releases/v0.1.0-alpha.md](docs/releases/v0.1.0-alpha.md#known-limitations): the dashboard does not control OBS yet, and the fixes for the BRB scene JSON layout, ingest port 0, dashboard start errors and obs-websocket helper validation are open pull requests (#20–#23) that are not merged in this prerelease.
 
-[Unreleased]: https://github.com/saftman/streamkit/compare/v0.3.0-alpha...HEAD
+[Unreleased]: https://github.com/saftman/streamkit/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/saftman/streamkit/releases/tag/v1.0.0
 [0.3.0-alpha]: https://github.com/saftman/streamkit/releases/tag/v0.3.0-alpha
 [0.2.0-alpha]: https://github.com/saftman/streamkit/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/saftman/streamkit/releases/tag/v0.1.0-alpha

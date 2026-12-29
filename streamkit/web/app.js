@@ -93,9 +93,11 @@
     keys: { title: "Stream Sources", kicker: "Monitor" },
     alerts: { title: "Alerts", kicker: "Monitor" },
     recordings: { title: "Recordings", kicker: "Library" },
+    history: { title: "History", kicker: "Library" },
     overlays: { title: "Overlays", kicker: "Library" },
     plugins: { title: "Plugins", kicker: "Library" },
     deploy: { title: "Deployment", kicker: "System" },
+    connect: { title: "Connect", kicker: "System" },
     diagnostics: { title: "Diagnostics", kicker: "System" },
     settings: { title: "Settings", kicker: "System" },
     setup: { title: "First-run setup", kicker: "Get started" },
@@ -103,6 +105,7 @@
 
   /* ---------- Client state ---------- */
   const SESSION_TOKEN_KEY = "streamkit.auth.token";
+  const OVERLAY_TOKEN_KEY = "streamkit.overlay.token";
   let authToken = "";
   try { authToken = window.sessionStorage.getItem(SESSION_TOKEN_KEY) || ""; } catch (err) { authToken = ""; }
 
@@ -113,6 +116,10 @@
     obsBusy: false,
     alertBusy: false,
     alertFilter: "all",
+    alertSnapshotPending: false,
+    alertSnapshotError: false,
+    alertSnapshotRequest: 0,
+    alertMarkup: null,
     pendingKinds: new Set(),
     bitrateHistory: [],
     lastSampleKey: "",
@@ -313,6 +320,7 @@
     }
     const prevStatus = app.state && app.state.stream ? app.state.stream.status : null;
     app.state = next;
+    app.alertSnapshotError = false;
     const stream = next.stream || {};
     if (prevStatus && (prevStatus === "live" || prevStatus === "degraded") && stream.status === "offline") {
       app.interruptions.unshift({
@@ -330,15 +338,25 @@
   }
 
   async function loadSnapshot(options = {}) {
+    const request = ++app.alertSnapshotRequest;
+    app.alertSnapshotPending = true;
+    if (app.page === "alerts") renderAlertsContent();
     try {
       const data = await apiAction("/api/state");
+      if (request === app.alertSnapshotRequest) app.alertSnapshotError = false;
       const applied = applyState(data, "snapshot");
       if (!applied && !options.quiet) toast("Snapshot already up to date.", "info", 1600);
       return true;
     } catch (err) {
       if (err.status === 401) return false;
+      if (request === app.alertSnapshotRequest) app.alertSnapshotError = true;
       if (!options.quiet) toast(err.message || "Could not load state.", "danger", 4000);
       return false;
+    } finally {
+      if (request === app.alertSnapshotRequest) {
+        app.alertSnapshotPending = false;
+        if (app.page === "alerts") renderAlertsContent();
+      }
     }
   }
 
@@ -348,6 +366,7 @@
     sync.state = next;
     if (next === "online") sync.onlineSince = Date.now();
     updateChrome();
+    if (app.page === "alerts") renderAlertsContent();
   }
 
   function parseSseBlock(raw) {
@@ -461,10 +480,17 @@
   }
 
   async function refreshNow(button) {
-    if (button) { button.disabled = true; button.classList.add("is-pending"); }
+    // Keep the Alerts retry control focusable while its request is in progress.
+    if (button) {
+      if (button.id !== "alerts-refresh") button.disabled = true;
+      button.classList.add("is-pending");
+    }
     const wasOffline = sync.state !== "online";
     const ok = await loadSnapshot({ quiet: true });
-    if (button && button.isConnected) { button.disabled = false; button.classList.remove("is-pending"); }
+    if (button && button.isConnected) {
+      if (button.id !== "alerts-refresh") button.disabled = false;
+      button.classList.remove("is-pending");
+    }
     if (sync.state === "auth") return;
     if (ok) {
       toast("Snapshot refreshed.", "success", 1500);
@@ -1272,7 +1298,7 @@
         <article class="card metric-card"><header class="card-head"><div class="card-title"><span class="card-icon">${icon("arrow-down")}</span><h3>Incoming bitrate</h3></div>${qualityBadge(q)}</header><div class="card-body"><div class="metric-value">${esc(fmtKbps(s.bitrate_kbps))}</div><p class="note-line">${esc(q.basis || "No measured bitrate is available.")}</p><div class="card-foot"><span class="meta-chip">${icon("clock")}${mon.updated_at ? esc(fmtRelative(mon.updated_at)) : "Not sampled"}</span></div></div></article>
         <article class="card metric-card"><header class="card-head"><div class="card-title"><span class="card-icon">${icon("arrow-up")}</span><h3>Outgoing bitrate</h3></div></header><div class="card-body"><div class="metric-value">${esc(fmtKbps(s.outgoing_bitrate_kbps))}</div><p class="note-line">Measured from relay bytes sent to readers. ${esc(q.label || "Unavailable")}.</p><div class="card-foot"><span class="meta-chip">${icon("live")}${esc(s.active_ingest || "No active ingest")}</span></div></div></article>
         <article class="card metric-card"><header class="card-head"><div class="card-title"><span class="card-icon">${icon("clock")}</span><h3>Connection health</h3></div>${badge(s.status_label || "Unavailable", streamBadgeTone(s.status))}</header><div class="card-body"><div class="metric-value">${esc(fmtDuration(s.uptime_seconds))}</div><p class="note-line">Stream uptime from relay online time. Active source: <span class="mono">${esc(s.active_source || "—")}</span>.</p><div class="card-foot"><span class="meta-chip">${icon("shield")}${s.measured ? (s.stale ? "Stale data" : "Measured") : "Not measured"}</span></div></div></article>
-        <article class="card metric-card"><header class="card-head"><div class="card-title"><span class="card-icon">${icon("network")}</span><h3>Relay API</h3></div>${badge(measured ? "Measured" : "Unavailable", measured ? "success" : "neutral")}</header><div class="card-body"><div class="metric-value metric-value-sm">${esc(mon.status === "measured" ? "MediaMTX reachable" : "No measurement")}</div><p class="note-line">${esc(mon.note || "No monitoring sample yet.")}</p><div class="card-foot"><span class="mono note-line">${esc(mon.api_url || "No API URL")}</span></div></div></article>
+        <article class="card metric-card"><header class="card-head"><div class="card-title"><span class="card-icon">${icon("network")}</span><h3>Relay API</h3></div>${badge(measured ? "Measured" : "Unavailable", measured ? "success" : "neutral")}</header><div class="card-body"><div class="metric-value metric-value-sm">${esc(mon.status === "measured" ? (mon.source === "Local SSH tunnel" ? "Tunnel reachable" : "MediaMTX reachable") : "No measurement")}</div><p class="note-line">${esc(mon.note || "No monitoring sample yet.")}</p><div class="card-foot"><span class="meta-chip">${icon("shield")}${esc(mon.source || "MediaMTX API")}</span><span class="mono note-line">${esc(mon.api_url || "No API URL")}</span></div></div></article>
       </div>
       ${!measured ? stateBox(mon.error_code === "remote_relay" ? "warning" : "warning", "alert", "Relay monitoring is unavailable", mon.note || "No measured data is available.") : ""}
       <div class="content-grid">
@@ -1435,32 +1461,109 @@
   }
 
   /* ---------- Alerts ---------- */
+  // The four illustration copies in web/ match the original design kit in
+  // assets/empty-states. They are served and packaged with the dashboard.
+  const alertStatePanel = (kind, title, text) =>
+    `<div class="alerts-state" data-alert-state="${kind}"><img src="/alert-state-${kind}.svg" alt="" width="160" height="120"><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;
+
   function renderAlertsContent() {
-    const state = app.state;
     const root = $("#alerts-content");
-    if (!state || !root) return;
-    const alerts = state.alerts || { items: [], unread_count: 0, error: null };
-    const items = alerts.items || [];
-    const unread = Number(alerts.unread_count || 0);
-    const ackAll = $("#alerts-ack-all");
-    if (ackAll) ackAll.disabled = unread <= 0 || app.alertBusy;
+    if (!root) return;
+    const alerts = app.state && app.state.alerts;
+    const items = alerts && Array.isArray(alerts.items) ? alerts.items : [];
+    const unread = alerts ? Number(alerts.unread_count || 0) : 0;
     const shown = app.alertFilter === "unread" ? items.filter((item) => !item.acknowledged) : items;
-    const filters = `<div class="row"><button class="btn btn-sm ${app.alertFilter === "all" ? "btn-primary" : "btn-secondary"}" type="button" data-alert-filter="all">All alerts (${items.length})</button><button class="btn btn-sm ${app.alertFilter === "unread" ? "btn-primary" : "btn-secondary"}" type="button" data-alert-filter="unread">Unread (${unread})</button><span class="meta-chip">${icon("alerts")}${unread} unread</span></div>`;
-    const list = shown.length
-      ? `<div class="stack-sm">${shown.map((item) => {
+    const auth = app.authRequired || sync.state === "auth";
+    const disconnected = sync.state === "offline" || sync.state === "stale" || sync.state === "reconnecting";
+    const failed = Boolean(app.alertSnapshotError || (alerts && alerts.error) || disconnected);
+    const loading = !auth && (app.alertSnapshotPending || (!failed && !alerts));
+    const ackAll = $("#alerts-ack-all");
+    if (ackAll) ackAll.disabled = !alerts || unread <= 0 || app.alertBusy || auth || failed;
+    const count = alerts ? `${unread} unread` : "Waiting for alerts";
+    setText("alerts-all-label", alerts ? `All alerts (${items.length})` : "All alerts");
+    setText("alerts-unread-label", alerts ? `Unread (${unread})` : "Unread");
+    setText("alerts-unread-count", count);
+    $$("[data-alert-filter]", $("#alerts-filters")).forEach((button) => {
+      const active = button.dataset.alertFilter === app.alertFilter;
+      button.classList.toggle("btn-primary", active);
+      button.classList.toggle("btn-secondary", !active);
+      button.setAttribute("aria-pressed", String(active));
+    });
+    const refresh = $("#alerts-refresh");
+    if (refresh) {
+      const label = app.alertSnapshotPending ? "Refreshing alerts…" : failed ? "Try again" : "Refresh alerts";
+      if (refresh.textContent !== label) refresh.textContent = label;
+      refresh.setAttribute("aria-disabled", String(auth || app.alertSnapshotPending));
+    }
+    let panel = "";
+    let announcement = "";
+    const list = shown.length ? `<div class="stack-sm">${shown.map((item) => {
           const tone = severityTone(item.severity);
           const time = typeof item.timestamp === "number" ? `${fmtDateTime(item.timestamp)} (${fmtRelative(item.timestamp)})` : "—";
-          return `<article class="card"><div class="card-body"><div class="row-between"><div class="row">${badge(String(item.severity || "info").toUpperCase(), tone)}${item.acknowledged ? badge("Acknowledged", "neutral") : badge("Unread", "warning")}<span class="meta-chip">${icon("clock")}${esc(time)}</span></div><button class="btn btn-sm btn-secondary" type="button" data-alert-ack="${esc(item.id)}"${item.acknowledged || app.alertBusy ? " disabled" : ""}>${item.acknowledged ? "Acknowledged" : "Acknowledge"}</button></div><div><strong>${esc(item.message || labelize(item.type))}</strong><div class="note-line">${esc(labelize(item.type))} · id ${esc(item.id)}</div></div></div></article>`;
-        }).join("")}</div>`
-      : emptyState("alerts", app.alertFilter === "unread" && items.length ? "No unread alerts" : "No alerts", app.alertFilter === "unread" && items.length ? "Every alert has been acknowledged." : "Operational alerts from StreamKit will appear here when reported by the local alert store.");
-    root.innerHTML = `
-      ${alerts.error ? stateBox("danger", "alert", "Alert store error", alerts.error) : ""}
-      ${filters}
-      ${list}
-      <p class="note-line">Acknowledgement is confirmed by the local server (action <span class="mono">alerts:write</span>) and syncs to all connected clients.</p>`;
+          return `<article class="card"><div class="card-body"><div class="row-between"><div class="row">${badge(String(item.severity || "info").toUpperCase(), tone)}${item.acknowledged ? badge("Acknowledged", "neutral") : badge("Unread", "warning")}<span class="meta-chip">${icon("clock")}${esc(time)}</span></div><button class="btn btn-sm btn-secondary" type="button" data-alert-ack="${esc(item.id)}"${item.acknowledged || app.alertBusy || failed || auth ? " disabled" : ""}>${item.acknowledged ? "Acknowledged" : "Acknowledge"}</button></div><div><strong>${esc(item.message || labelize(item.type))}</strong><div class="note-line">${esc(labelize(item.type))} · id ${esc(item.id)}</div></div></div></article>`;
+        }).join("")}</div>` : "";
+    if (auth) {
+      panel = alertStatePanel("recoverable-error", "Alerts unavailable", "Enter the dashboard token using the connection banner.");
+      announcement = "Alerts unavailable. Authentication is required.";
+    } else if (loading && !list) {
+      panel = alertStatePanel("loading", "Loading alerts", "Getting alerts from your local server.");
+      announcement = "Loading alerts.";
+    } else if (failed) {
+      const detail = alerts && alerts.error ? "The local alert store could not be read." : "The local server could not be reached.";
+      panel = alertStatePanel("recoverable-error", "Could not load alerts", `${detail} Choose Try again to refresh.${list ? " Showing the last confirmed alerts." : ""}`);
+      announcement = list ? "Could not refresh alerts. Showing the last confirmed alerts." : "Could not load alerts. Try again.";
+    } else if (!list) {
+      if (items.length && app.alertFilter === "unread") {
+        panel = alertStatePanel("no-results", "No unread alerts", "Every alert has been acknowledged. Select All alerts to view them.");
+        announcement = "No unread alerts. Every alert has been acknowledged.";
+      } else {
+        panel = alertStatePanel("first-use", "No alerts yet", "Operational alerts from StreamKit will appear here when reported by the local alert store.");
+        announcement = "No alerts yet.";
+      }
+    } else {
+      announcement = loading ? "Refreshing alerts. Showing the last confirmed alerts." : `${shown.length} ${app.alertFilter === "unread" ? "unread " : ""}${shown.length === 1 ? "alert" : "alerts"} shown.`;
+    }
+    root.setAttribute("aria-busy", String(loading));
+    // Avoid replacing unchanged markup or focus on the stable filter controls.
+    const markup = panel + list;
+    if (app.alertMarkup !== markup) {
+      const focused = document.activeElement;
+      const focusedAlert = focused && root.contains(focused) ? focused.dataset.alertAck : undefined;
+      root.innerHTML = markup;
+      app.alertMarkup = markup;
+      if (focusedAlert !== undefined) {
+        const button = $$("[data-alert-ack]", root).find((item) => item.dataset.alertAck === focusedAlert && !item.disabled);
+        if (button) button.focus({ preventScroll: true });
+      }
+    }
+    // Keep the live region persistent and silent unless the result changed.
+    const status = $("#alerts-announcement");
+    if (status && status.textContent !== announcement) status.textContent = announcement;
   }
 
-  /* ---------- Unavailable library pages ---------- */
+  /* ---------- Library pages ---------- */
+  async function renderHistoryContent() {
+    const root = $("#history-content");
+    if (!root) return;
+    root.innerHTML = `<article class="card"><div class="card-body">${emptyState("clock", "Loading session history", "Reading stored session records.")}</div></article>`;
+    try {
+      const data = await apiAction("/api/history?limit=50", { headers: { Accept: "application/json" } });
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      if (!sessions.length) {
+        root.innerHTML = `<article class="card"><div class="card-body">${emptyState("clock", "No session records yet", "Stored sessions will appear here once session recording is connected.")}</div></article>`;
+        return;
+      }
+      const rows = sessions.map((session) => `<tr><td>${esc(session.title || "Untitled session")}</td><td>${esc(session.started_at)}</td><td>${esc(session.ended_at || "In progress")}</td><td>${esc(session.duration_seconds)}</td><td>${esc(session.avg_bitrate_kbps)}</td><td>${esc(session.disconnect_count ?? 0)}</td></tr>`).join("");
+      root.innerHTML = `<article class="card">
+        <header class="card-head"><div class="card-title"><span class="card-icon">${icon("clock")}</span><h3 id="session-history-title">Session history</h3></div>${badge(sessions.length + " shown")}</header>
+        <div class="card-body"><div class="table-wrap" role="region" aria-labelledby="session-history-title" tabindex="0">
+          <table class="data"><thead><tr><th>Title</th><th>Started</th><th>Ended</th><th>Duration (seconds)</th><th>Average bitrate (kbps)</th><th>Disconnects</th></tr></thead><tbody>${rows}</tbody></table>
+        </div></div></article>`;
+    } catch (error) {
+      root.innerHTML = `<article class="card"><div class="card-body">${emptyState("clock", "Session history unavailable", error.message || "The history request failed.")}</div></article>`;
+    }
+  }
+
   function renderRecordingsContent() {
     const state = app.state;
     const root = $("#recordings-content");
@@ -1528,6 +1631,250 @@
           ${servers.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Name</th><th>Type</th><th>Role</th><th>Address</th><th>Registered</th><th></th></tr></thead><tbody>${servers.map((sv) => `<tr><td><strong>${esc(sv.name)}</strong></td><td>${esc(sv.type || "custom")}</td><td>${esc(labelize(sv.role))}</td><td class="mono">${esc(formatHostPort(sv.host, sv.port))}</td><td class="note-line">${sv.created_at ? esc(fmtDateTime(sv.created_at)) : "—"}</td><td><button class="btn btn-sm btn-danger" type="button" data-delete-server="${esc(sv.id)}" data-server-name="${esc(sv.name)}">${icon("trash")}Remove</button></td></tr>`).join("")}</tbody></table></div>` : emptyState("box", "No components registered", "Add an encoder, relay or other component above.")}
         </div>
       </article>`;
+  }
+
+  /* ---------- StreamKit Connect ---------- */
+  let connectRevision = 0;
+  let connectEncoder;
+
+  let phoneQrTimer;
+  let phoneRevision = 0;
+
+  function hidePhoneQr() {
+    phoneRevision++;
+    clearTimeout(phoneQrTimer);
+    const canvas = $("#phone-qr");
+    if (canvas) {
+      canvas.width = 0;
+      canvas.hidden = true;
+      $("#phone-show").textContent = "Show private QR";
+    }
+  }
+
+  function showPhoneQr(url) {
+    const qr = qrcodegen.QrCode.encodeText(url, qrcodegen.QrCode.Ecc.MEDIUM);
+    const canvas = $("#phone-qr");
+    const scale = 6;
+    canvas.width = canvas.height = (qr.size + 8) * scale;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "white";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = "black";
+    for (let y = 0; y < qr.size; y++) {
+      for (let x = 0; x < qr.size; x++) {
+        if (qr.getModule(x, y)) context.fillRect((x + 4) * scale, (y + 4) * scale, scale, scale);
+      }
+    }
+    canvas.hidden = false;
+    $("#phone-show").textContent = "Hide QR now";
+    phoneQrTimer = window.setTimeout(hidePhoneQr, 45000);
+  }
+
+  function phoneSetup(data, lan) {
+    const root = $("#connect-result");
+    const hosts = data.phone_hosts || [];
+    if (!hosts.length || !lan.encoder) {
+      root.innerHTML = '<p>Choose a local relay on your OBS computer and connect to Wi-Fi or a private VPN. Keep the default relay listener, then recheck.</p><div><button class="btn btn-primary" type="button" data-page="setup">Open setup</button></div>';
+      return;
+    }
+    const enc = lan.encoder;
+    root.innerHTML = `
+      <article class="card connect-primary"><div class="card-body">
+        <h3>1. Prepare your OBS computer</h3>
+        <p>Use the same trusted Wi-Fi or connect both devices to a private VPN. No public IP check or port forwarding is required.</p>
+        <label class="setup-field">PC address reachable from the phone
+          <select id="phone-host">${hosts.map((host) => `<option value="${esc(host)}"${host === enc.host ? " selected" : ""}>${esc(host)}</option>`).join("")}</select>
+        </label>
+        ${data.synthetic_demo ? '<p class="note-line">Demo only. On your PC you can restrict the relay to one phone address.</p>' : `
+        <form id="phone-relay" class="form-row">
+          <label class="field">Phone Wi-Fi or VPN IP<input id="phone-ip" type="text" autocomplete="off" placeholder="Phone address" required maxlength="45"></label>
+          <button type="submit" class="btn btn-secondary">Download private relay config</button>
+        </form>
+        <p class="note-line">Start MediaMTX with the downloaded mediamtx.yml. Only this phone IP can publish, only this PC can read. RTMP is off. Keep the file private and regenerate it if the phone IP changes.</p>`}
+      </div></article>
+      <article class="card"><div class="card-body">
+        <h3>2. Send from IRL Pro</h3>
+        <p>Create an SRT connection in caller mode on UDP ${esc(enc.srt_port)}. Use the full URL or enter the PC address, port and stream ID separately. Leave SRTLA bonding off.</p>
+        <p class="note-line">These actions include your stream key. Scan privately with an offline reader and paste the text in IRL Pro. The QR hides after 45 seconds. The key stays valid.</p>
+        <div class="row"><button id="phone-show" class="btn btn-primary" type="button" data-phone-action="qr">Show private QR</button>
+          <button class="btn btn-secondary" type="button" data-phone-action="srt">Copy SRT URL</button>
+          <button class="btn btn-secondary" type="button" data-phone-action="id">Copy stream ID</button></div>
+        <canvas id="phone-qr" hidden role="img" aria-label="Private SRT publish URL with stream key"></canvas>
+      </div></article>
+      <article class="card"><div class="card-body">
+        <h3>3. Add a Media Source in OBS</h3>
+        <p>Start the phone stream. In OBS, add a Media Source, clear Local File and paste the local read URL into Input. Keep it private. Check picture and audio in the preview.</p>
+        <div class="row"><button class="btn btn-secondary" type="button" data-phone-action="obs">Copy OBS input</button></div>
+        <p>Choose your destination in OBS → Settings → Stream. Only OBS needs your platform credentials. Start Streaming when ready.</p>
+      </div></article>`;
+    $("#phone-host").addEventListener("change", hidePhoneQr);
+    const form = $("#phone-relay");
+    if (form) form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const file = await setupRequest("/api/setup/phone-relay", { method: "POST", body: { phone_ip: $("#phone-ip").value } });
+        if (form.isConnected && app.page === "connect") {
+          downloadSetupText(file.filename, file.yaml, "text/yaml");
+          setText("connect-message", "Private config downloaded. Start MediaMTX with this file.");
+        }
+      } catch (error) { setText("connect-message", error.message); }
+    });
+    root.querySelectorAll("[data-phone-action]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const action = button.dataset.phoneAction;
+        const closing = action === "qr" && !$("#phone-qr").hidden;
+        hidePhoneQr();
+        if (closing) return;
+        const revision = phoneRevision;
+        button.disabled = true;
+        try {
+          const result = await apiAction("/api/setup/reveal", { method: "POST", action: "setup:write", body: { field: "ingest" } });
+          if (revision !== phoneRevision || !button.isConnected || document.hidden) return;
+          const primary = result.endpoints.primary;
+          if (primary.srt_port !== enc.srt_port || primary.srt_latency_ms !== enc.srt_latency_ms) {
+            throw new Error("Setup changed. Recheck before continuing.");
+          }
+          const key = primary.obs_stream_key;
+          const publish = "srt://" + formatHostPort($("#phone-host").value, enc.srt_port)
+            + "?streamid=publish:" + key + "&latency=" + enc.srt_latency_ms;
+          if (action === "qr") { showPhoneQr(publish); return; }
+          const read = "srt://127.0.0.1:" + enc.srt_port + "?streamid=read:" + key;
+          const value = action === "obs" ? read : action === "id" ? "publish:" + key : publish;
+          flashButton(button, await copyText(value) ? "Copied!" : "Copy failed");
+        } catch (error) { toast(error.message, "danger", 4000); }
+        finally { button.disabled = false; }
+      });
+    });
+  }
+
+  function connectCard(mode, primary) {
+    const tone = { available: "success", needs_setup: "warning", unavailable: "danger" }[mode.status];
+    const urls = primary && mode.encoder ? ["srt", "rtmp"].map((kind) => `
+      <div class="connect-endpoint">
+        <strong>${kind.toUpperCase()}</strong><code>${esc(mode.encoder[kind + "_url"])}</code>
+        <button type="button" class="btn btn-secondary" data-connect-copy="${kind}" aria-describedby="connect-key-note">Copy ${kind.toUpperCase()} URL</button>
+      </div>`).join("") : "";
+    return `<article class="card${primary ? " connect-primary" : ""}"><div class="card-body">
+      ${primary ? '<span class="kicker">Connection for this setup</span>' : ""}
+      <div class="connect-heading"><h3>${esc(mode.label)}</h3>${badge(labelize(mode.status), tone)}</div>
+      <p>${esc(mode.reason)}</p>
+      ${urls ? '<p class="note-line" id="connect-key-note">The key is hidden here. Copying includes the full stream key. Only paste it into your encoder.</p>' : ""}
+      ${urls}
+    </div></article>`;
+  }
+
+  function updateBackupPlan() {
+    const result = $("#plan-result");
+    const inputs = ["mobile", "down", "up", "send", "output"].map((id) => $("#plan-" + id));
+    const invalid = inputs.find((input) => !input.validity.valid);
+    if (invalid) {
+      result.textContent = invalid.validity.valueMissing && !invalid.validity.badInput
+        ? "Enter all three speeds and both stream rates in Mbps. Use 0 for an unavailable link."
+        : invalid.labels[0].textContent.trim() + " — " + invalid.validationMessage;
+      return;
+    }
+    const [mobile, down, up, send, output] = inputs.map((input) => input.valueAsNumber);
+    // Compare integer kbps to avoid rounding an insufficient connection up.
+    const budget = (speed) => Math.floor(speed * 750);
+    const rate = (mbps) => Math.ceil(mbps * 1000);
+    const issues = [];
+    if (rate(send) > budget(mobile)) {
+      issues.push("Phone upload is low. Lower the IRL Pro rate or try another mobile network before relying on backup.");
+    }
+    if (rate(send) > budget(down)) {
+      issues.push("Home download is low. Lower the incoming rate or move OBS to a faster connection.");
+    }
+    if (rate(output) > budget(up)) {
+      issues.push("Home upload is low. Lower the OBS rate, move OBS or bypass home without local scenes.");
+    }
+    const summary = "Phone budget " + budget(mobile) + " kbps · Home receive " + budget(down)
+      + " kbps · OBS output " + budget(up) + " kbps";
+    result.textContent = [summary, ...issues].join("\n") + (issues.length ? "" :
+      "\nBoth rates fit the estimate. Preview in OBS and test each phone link separately before going live.");
+  }
+
+  async function loadConnect(probe = false) {
+    hidePhoneQr();
+    const revision = ++connectRevision;
+    const root = $("#connect-result");
+    const scenario = $("#connect-scenario").value;
+    const planning = scenario === "srtla";
+    $("#backup-plan").hidden = !planning;
+    $("#connect-refresh").hidden = planning;
+    $(".connect-probe").hidden = planning || scenario === "phone";
+    const message = $("#connect-message");
+    connectEncoder = null;
+    root.replaceChildren();
+    if (planning) {
+      message.textContent = "";
+      updateBackupPlan();
+      return;
+    }
+    message.textContent = probe ? "Checking public IP…" : "Checking local connections…";
+    $("#connect-probe").disabled = true;
+    try {
+      const route = probe ? "/api/connect/public-ip" : "/api/connect";
+      const options = probe ? { method: "POST", action: "connect:probe" } : {};
+      const data = await apiAction(route + "?scenario=" + encodeURIComponent(scenario === "phone" ? "lan" : scenario), options);
+      if (revision !== connectRevision || app.page !== "connect") return;
+      const ip = data.detected.public_ip;
+      message.textContent = ip.status === "ok"
+        ? `Public IP ${ip.address}. This does not confirm that incoming connections work.`
+        : ip.status === "unavailable" ? "Public IP lookup failed. You can still use the local checks."
+        : "Local checks only. Internet reachability is unverified.";
+      if (data.synthetic_demo) {
+        $("#connect-privacy").textContent = "This demo uses sample addresses. No network lookup is performed.";
+        $("#connect-probe").textContent = "Simulate IP check";
+      }
+      if (!data.configured) {
+        root.innerHTML = `<div class="row"><p>Save your ingest settings to get encoder addresses.</p>
+          <button class="btn btn-primary" type="button" data-page="setup">Open setup</button></div>`;
+        return;
+      }
+      if (scenario === "phone") {
+        phoneSetup(data, data.modes.find((mode) => mode.mode === "lan"));
+        return;
+      }
+      // A PC-only fallback is unusable on a phone. Show the Wi-Fi limitation instead.
+      const selected = scenario === "lan" ? "lan" : data.recommended;
+      const best = data.modes.find((mode) => mode.mode === selected);
+      const others = data.modes.filter((mode) => mode !== best);
+      connectEncoder = best.encoder;
+      root.innerHTML = `${connectCard(best, true)}
+        <div class="connect-modes">${others.map((mode) => connectCard(mode, false)).join("")}</div>`;
+    } catch (err) {
+      if (revision === connectRevision) message.textContent = err.message || "Connection check failed. Try Recheck.";
+    } finally {
+      if (revision === connectRevision) $("#connect-probe").disabled = false;
+    }
+  }
+
+  async function copyConnectUrl(event) {
+    const button = event.target.closest("[data-connect-copy]");
+    if (!button || !connectEncoder || button.disabled) return;
+    const encoder = connectEncoder;
+    const kind = button.dataset.connectCopy;
+    button.disabled = true;
+    try {
+      const data = await apiAction("/api/setup/reveal", { method: "POST", action: "setup:write", body: { field: "ingest" } });
+      if (app.page !== "connect" || encoder !== connectEncoder) return;
+      const primary = data.endpoints.primary;
+      const source = new URL(primary[kind + "_url"]);
+      const destination = new URL(encoder[kind + "_url"]);
+      if (source.port !== destination.port || primary.srt_latency_ms !== encoder.srt_latency_ms) {
+        throw new Error("Setup changed. Recheck before copying.");
+      }
+      source.hostname = destination.hostname;
+      if (source.hostname !== destination.hostname || !await copyText(source.href)) {
+        throw new Error("Copy failed. Check clipboard permissions and try again.");
+      }
+      flashButton(button, "Copied!");
+      setText("connect-message", "Copied the full " + kind.toUpperCase() + " URL with your stream key.");
+    } catch (err) {
+      if (err.status !== 401) toast(err.message || "Could not copy the encoder URL.", "danger", 4200);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   /* ---------- Diagnostics ---------- */
@@ -1649,7 +1996,7 @@ function renderSettingsContent() {
 
   /* ---------- Active page rendering and navigation ---------- */
   function renderActivePage() {
-    if (!app.state) return;
+    if (!app.state && app.page !== "alerts") return;
     switch (app.page) {
       case "overview": renderOverview(); break;
       case "live": renderLiveContent(); break;
@@ -1660,6 +2007,7 @@ function renderSettingsContent() {
       case "automation": renderAutomationContent(); break;
       case "alerts": renderAlertsContent(); break;
       case "recordings": renderRecordingsContent(); break;
+      case "history": renderHistoryContent(); break;
       case "plugins": renderPluginsContent(); break;
       case "deploy": renderDeployContent(); break;
       case "diagnostics": renderDiagnosticsContent(); break;
@@ -1671,7 +2019,7 @@ function renderSettingsContent() {
 
   function renderAll() {
     updateChrome();
-    if (app.state) renderActivePage();
+    if (app.state || app.page === "alerts") renderActivePage();
     syncCommandButtons();
     if (!$("#mobile-sheet").hidden) renderMobileSheet();
     window.requestAnimationFrame(() => drawAllCharts());
@@ -1702,6 +2050,7 @@ function renderSettingsContent() {
 
   function showPage(name, options = {}) {
     const page = PAGES[name] ? name : "overview";
+    if (app.page === "connect") hidePhoneQr();
     app.page = page;
     $$(".page").forEach((section) => { section.hidden = section.id !== `page-${page}`; });
     $$(".nav-link").forEach((btn) => {
@@ -1720,6 +2069,7 @@ function renderSettingsContent() {
     closeMobileSheet();
     if (page === "setup" && !setupState.loaded) loadSetup();
     if (page === "overlays") queueOverlayPreview();
+    if (page === "connect") loadConnect();
     renderActivePage();
     syncCommandButtons();
     window.scrollTo({ top: 0, behavior: "auto" });
@@ -1727,18 +2077,23 @@ function renderSettingsContent() {
   }
 
   /* ---------- OBS overlay editor ---------- */
-  const overlayDefaults = { brb: "Be right back", offline: "Stream offline", lowbitrate: "Signal is unstable" };
+  const overlayDefaults = { brb: "Be right back", offline: "Stream offline", lowbitrate: "Low Bitrate" };
   let overlayTimer;
   let overlayRevision = 0;
   let currentOverlay;
 
   function updateConnectionOverlay() {
     const mode = $("#connection-overlay-mode").value;
+    const tokenInput = $("#connection-overlay-token");
+    const overlayToken = tokenInput ? tokenInput.value.trim() : "";
     const url = new URL("/connection-overlay.html", window.location.origin);
     url.searchParams.set("mode", mode);
+    if (overlayToken) url.hash = "token=" + encodeURIComponent(overlayToken);
     $("#connection-overlay-url").value = url.href;
-    url.searchParams.set("preview", $("#connection-overlay-preview-state").value);
-    $("#connection-overlay-preview").src = url.href;
+    const previewUrl = new URL("/connection-overlay.html", window.location.origin);
+    previewUrl.search = url.search;
+    previewUrl.searchParams.set("preview", $("#connection-overlay-preview-state").value);
+    $("#connection-overlay-preview").src = previewUrl.href;
   }
 
   async function copyConnectionOverlay() {
@@ -1751,9 +2106,12 @@ function renderSettingsContent() {
     }
   }
 
-  function queueOverlayPreview() {
+  function queueOverlayPreview(event) {
     const form = $("#overlay-form");
     const { kind, text, background, canvas } = form.elements;
+    if (event && event.target === kind) {
+      background.value = kind.value === "lowbitrate" ? "transparent" : "dark";
+    }
     const revision = ++overlayRevision;
     const portrait = canvas.value === "portrait";
     const preview = $("#overlay-preview");
@@ -1805,6 +2163,7 @@ function renderSettingsContent() {
     if (!message) { el.hidden = true; el.textContent = ""; return; }
     el.hidden = false;
     el.textContent = message;
+    el.scrollIntoView({ block: "nearest" });
   }
 
   function setupShowStatus(message) {
@@ -1936,6 +2295,8 @@ function renderSettingsContent() {
     $("#setup-stream-key").value = "";
     $("#setup-backup-enabled").checked = Boolean(c.backup_stream_key_masked);
     $("#setup-backup-key").value = "";
+    $("#setup-tunnel-monitoring").checked = Boolean(c.tunnel_monitoring);
+    $("#setup-tunnel-api-port").value = c.tunnel_api_port ?? "";
     $("#setup-obs-host").value = c.obs_host;
     $("#setup-obs-port").value = c.obs_port;
     $("#setup-obs-tls").checked = Boolean(c.obs_tls);
@@ -1961,6 +2322,8 @@ function renderSettingsContent() {
       streamKey: $("#setup-stream-key").value.trim(),
       backupEnabled: $("#setup-backup-enabled").checked,
       backupKey: $("#setup-backup-key").value.trim(),
+      tunnelMonitoring: $("#setup-tunnel-monitoring").checked,
+      tunnelApiPort: $("#setup-tunnel-api-port").value.trim(),
       obsHost: $("#setup-obs-host").value.trim(),
       obsPort: $("#setup-obs-port").value.trim(),
       obsTls: $("#setup-obs-tls").checked,
@@ -1979,6 +2342,10 @@ function renderSettingsContent() {
       rtmp_port: setupNumber("#setup-rtmp-port", "RTMP port", { integer: true, min: 1 }),
       srt_port: setupNumber("#setup-srt-port", "SRT port", { integer: true, min: 1 }),
       srt_min_latency_ms: setupNumber("#setup-srt-latency", "SRT latency", { integer: true, min: 1 }),
+      tunnel_monitoring: draft.tunnelMonitoring,
+      tunnel_api_port: draft.tunnelMonitoring
+        ? setupNumber("#setup-tunnel-api-port", "Local tunnel API port", { integer: true, min: 1, max: 65535 })
+        : (draft.tunnelApiPort ? setupNumber("#setup-tunnel-api-port", "Local tunnel API port", { integer: true, min: 1, max: 65535 }) : null),
     };
     if (draft.streamKey) payload.stream_key = draft.streamKey;
     if (!draft.backupEnabled) payload.backup_stream_key = null;
@@ -2478,7 +2845,10 @@ function renderSettingsContent() {
     if (autoBtn) { toggleAutomation(); return; }
 
     const refreshBtn = target.closest("[data-refresh-state]");
-    if (refreshBtn) { refreshNow(refreshBtn); return; }
+    if (refreshBtn) {
+      if (refreshBtn.getAttribute("aria-disabled") !== "true") refreshNow(refreshBtn);
+      return;
+    }
 
     const obsBtn = target.closest("[data-obs-test]");
     if (obsBtn) { runObsTest(obsBtn); return; }
@@ -2635,9 +3005,37 @@ function renderSettingsContent() {
     $("#connection-overlay-mode").addEventListener("change", updateConnectionOverlay);
     $("#connection-overlay-preview-state").addEventListener("change", updateConnectionOverlay);
     $("#connection-overlay-copy").addEventListener("click", copyConnectionOverlay);
+    const overlayTokenInput = $("#connection-overlay-token");
+    if (overlayTokenInput) {
+      try {
+        overlayTokenInput.value = window.sessionStorage.getItem(OVERLAY_TOKEN_KEY) || "";
+      } catch (err) { /* session only */ }
+      overlayTokenInput.addEventListener("input", () => {
+        const value = overlayTokenInput.value.trim();
+        try {
+          if (value) window.sessionStorage.setItem(OVERLAY_TOKEN_KEY, value);
+          else window.sessionStorage.removeItem(OVERLAY_TOKEN_KEY);
+        } catch (err) { /* session only */ }
+        updateConnectionOverlay();
+      });
+    }
     updateConnectionOverlay();
     $("#overlay-form").addEventListener("input", queueOverlayPreview);
     $("#overlay-form").addEventListener("submit", downloadOverlay);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) hidePhoneQr(); });
+    window.addEventListener("pagehide", hidePhoneQr);
+    $("#backup-plan").addEventListener("input", updateBackupPlan);
+    const relayHost = $("#plan-host");
+    const copyHost = $("#plan-copy");
+    relayHost.addEventListener("change", () => { copyHost.disabled = !relayHost.value; });
+    copyHost.addEventListener("click", async () => {
+      if (!relayHost.value) return;
+      flashButton(copyHost, await copyText(relayHost.value) ? "Copied!" : "Copy failed");
+    });
+    $("#connect-scenario").addEventListener("change", () => loadConnect());
+    $("#connect-refresh").addEventListener("click", () => loadConnect());
+    $("#connect-probe").addEventListener("click", () => loadConnect(true));
+    $("#connect-result").addEventListener("click", copyConnectUrl);
     $("#setup-back").addEventListener("click", () => { if (setupState.step > 0) goToSetupStep(setupState.step - 1); });
     $("#setup-next").addEventListener("click", setupNext);
     $("#setup-tabs").addEventListener("keydown", handleSetupTabKeydown);

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 120" width="160" height="120">
+  <style>
+    .line,.quiet,.accent,.warning,.panel { stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    .line { stroke: #65768c; } .quiet { stroke: #526277; }
+    .panel { fill: #18202b; stroke: #65768c; }
+    .accent { stroke: #5b9dff; } .warning { stroke: #f2b84b; }
+    @media (prefers-color-scheme: light) {
+      .line { stroke: #53677d; } .quiet { stroke: #687b91; }
+      .panel { fill: #eef3fa; stroke: #53677d; }
+      .accent { stroke: #245bb0; } .warning { stroke: #8a5700; }
+    }
+    @media (forced-colors: active) {
+      .line,.quiet,.accent,.warning,.panel { stroke: CanvasText; }
+      .panel { fill: Canvas; }
+    }
+  </style>
+  <rect class="line" x="26" y="22" width="108" height="76" rx="10"/>
+  <path class="quiet" d="M26 40h108M37 31h6m6 0h6"/>
+  <rect class="panel" x="43" y="50" width="74" height="36" rx="6"/>
+  <path class="accent" d="M62 61v14l9-7-9-7Zm17 0v14l9-7-9-7Z"/>
+  <path class="accent" d="M108 58v16m-8-8h16"/>
+</svg>

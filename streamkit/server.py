@@ -5,23 +5,28 @@ from __future__ import annotations
 import argparse
 import functools
 import hmac
+from ipaddress import IPv6Address, ip_address
 import json
 import os
 import queue
+import re
+import secrets
+import socket
 import ssl
 import sys
 import threading
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 from .alerts import AlertStore, AlertStoreError
+from .analytics import list_sessions, summarize_sessions
 from .health import get_health
 from .obs_probe import probe_obs
 from .overlays import render_overlay
-from .servers import ServerRegistry
+from .servers import ServerRegistry, ServerRegistryError
 from .state import DashboardState, StateConflict, StateError, StateStoreError
 from .setup import (
     SetupConfig,
@@ -29,6 +34,7 @@ from .setup import (
     SetupStoreError,
     apply_setup_update,
     build_diagnostic_report,
+    generate_stream_key,
     ingest_endpoints,
     public_setup_payload,
     render_relay_yaml,
@@ -37,18 +43,55 @@ from .setup import (
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_AUTHORITY = re.compile(r"(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9_.-]+)(?::([0-9]{1,5}))?")
+
+
+def _host_name(value: str) -> str:
+    """Normalize a host name or IP without resolving DNS."""
+    try:
+        address = ip_address(value)
+    except ValueError:
+        name = value.lower().removesuffix(".")
+        if not re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", name):
+            raise ValueError("expected a host name or IP address without a port") from None
+        return name
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
+def _request_host(authority: str) -> str:
+    match = _AUTHORITY.fullmatch(authority.strip(" \t"))
+    if match is None:
+        raise ValueError("invalid request authority")
+    host, port = match.groups()
+    if port is not None and not 1 <= int(port) <= 65535:
+        raise ValueError("invalid request port")
+    if host.startswith("["):
+        host = str(IPv6Address(host[1:-1]))
+    return _host_name(host)
 
 
 class DashboardHTTPServer(ThreadingHTTPServer):
     """Threading HTTP server that closes dashboard state and SSE clients cleanly."""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind an owned port and
+    # hijack traffic (for example another app on 8765). Bind exclusively there.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.state_service: Optional[DashboardState] = None
         self.auth_token: Optional[str] = None
+        self.overlay_token: Optional[str] = None
+        self.allowed_hosts: frozenset[str] = frozenset()
+        self.instance_id: str = ""
 
     def server_close(self) -> None:
         state = getattr(self, "state_service", None)
@@ -60,10 +103,38 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+class DashboardIPv6HTTPServer(DashboardHTTPServer):
+    address_family = socket.AF_INET6
+
+
 class DashboardHandler(SimpleHTTPRequestHandler):
     """Serve the static dashboard and local-only API endpoints."""
 
     server_registry: ServerRegistry
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        hosts = self.headers.get_all("Host", [])
+        try:
+            if len(hosts) != 1:
+                raise ValueError("expected one Host header")
+            host = _request_host(hosts[0])
+            target = urlsplit(self.path)
+            if target.scheme or target.netloc:
+                if target.scheme not in {"http", "https"} or _request_host(target.netloc) != host:
+                    raise ValueError("request target and Host disagree")
+        except ValueError:
+            self.send_error(400, "Invalid dashboard request authority")
+            return False
+
+        local_ip = _host_name(self.connection.getsockname()[0])
+        if host in self.server.allowed_hosts or host == local_ip:
+            return True
+        if local_ip in _LOOPBACK_HOSTS and host in _LOOPBACK_HOSTS:
+            return True
+        self.send_error(421, "Unexpected dashboard host")
+        return False
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -85,7 +156,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             raise ValueError(f"invalid JSON body: {exc}") from exc
 
     def end_headers(self) -> None:  # noqa: N802 (stdlib naming)
-        path = urlsplit(self.path).path
+        path = getattr(self, "path", "").partition("?")[0]
         if path == "/" or path.endswith((".html", ".js", ".css", ".svg", ".ico")):
             self.send_header("Cache-Control", "no-cache")
         super().end_headers()
@@ -102,6 +173,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return True
         header = self.headers.get("Authorization", "")
         supplied = header[7:].strip() if header.startswith("Bearer ") else self.headers.get("X-Streamkit-Token", "")
+        return hmac.compare_digest(supplied.encode("utf-8"), str(token).encode("utf-8"))
+
+    def _overlay_authorized(self) -> bool:
+        token = getattr(self.server, "overlay_token", None)
+        if not token:
+            return False
+        supplied = self.headers.get("X-Streamkit-Overlay-Token", "")
         return hmac.compare_digest(supplied.encode("utf-8"), str(token).encode("utf-8"))
 
     def _require_auth(self) -> bool:
@@ -205,13 +283,55 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def _load_setup(self) -> Optional[SetupConfig]:
         return self.setup_store.load()
 
+    def _handle_history(self) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        try:
+            limit = int(query.get("limit", ["50"])[-1])
+        except ValueError:
+            self._send_json(400, {"error": "limit must be an integer"})
+            return
+        if not 1 <= limit <= 200:
+            self._send_json(400, {"error": "limit must be between 1 and 200"})
+            return
+        path = getattr(self.server, "analytics_path", None)
+        if path is None or not Path(path).is_file():
+            self._send_json(200, {"sessions": [], "summary": summarize_sessions([])})
+            return
+        try:
+            sessions = list_sessions(path, limit=limit)
+        except Exception as exc:
+            self._send_json(500, {"error": str(exc)})
+            return
+        self._send_json(200, {"sessions": sessions, "summary": summarize_sessions(sessions)})
+
+    def _connect_report(self, *, probe: bool = False) -> None:
+        query = parse_qs(urlsplit(self.path).query)
+        scenario = query.get("scenario", ["auto"])[-1]
+        try:
+            config = self._load_setup()
+            from .connect import build_connect_report
+
+            report = build_connect_report(config, scenario=scenario, probe_public_ip=probe)
+            for tool in report["detected"]["dependencies"].values():
+                tool.pop("path", None)
+            self._send_json(200, report)
+        except SetupStoreError as exc:
+            self._send_json(500, {"error": "Could not read the saved setup."})
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+        return
+
     def do_GET(self) -> None:  # noqa: N802 (stdlib naming)
         path = urlsplit(self.path).path
-        if path.startswith("/api/") and not self._require_auth():
-            return
         if path == "/api/overlay/connection":
-            if self._require_action_header("overlay:status"):
-                self._send_json(200, self.state_service.connection_overlay())
+            if not self._require_action_header("overlay:status"):
+                return
+            if not (self._authorized() or self._overlay_authorized()):
+                self._require_auth()
+                return
+            self._send_json(200, self.state_service.connection_overlay())
+            return
+        if path.startswith("/api/") and not self._require_auth():
             return
         if path == "/api/state":
             try:
@@ -223,18 +343,36 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             self._handle_events()
             return
         if path == "/api/health":
-            self._send_json(200, get_health())
+            payload = get_health()
+            payload["service"] = "streamkit"
+            payload["instance_id"] = getattr(self.server, "instance_id", "")
+            self._send_json(200, payload)
+            return
+        if path == "/api/connect":
+            self._connect_report()
             return
         if path == "/api/servers":
-            self._send_json(200, {"servers": self.registry.list()})
+            try:
+                servers = self.registry.list()
+            except (ServerRegistryError, OSError) as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(200, {"servers": servers})
             return
         if path.startswith("/api/servers/"):
             server_id = path.removeprefix("/api/servers/").strip("/")
-            item = self.registry.get(server_id)
+            try:
+                item = self.registry.get(server_id)
+            except (ServerRegistryError, OSError) as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             if item is None:
                 self._send_json(404, {"error": "server not found"})
                 return
             self._send_json(200, item)
+            return
+        if path == "/api/history":
+            self._handle_history()
             return
         if path == "/api/alerts":
             query = parse_qs(urlsplit(self.path).query)
@@ -303,6 +441,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith("/api/") and not self._require_auth():
             return
+        if path == "/api/connect/public-ip":
+            if not self._require_action_header("connect:probe"):
+                return
+            if self.headers.get("Content-Length", "0") != "0":
+                self._send_json(400, {"error": "The public IP check takes no request body."})
+                return
+            self._connect_report(probe=True)
+            return
         if path == "/api/overlay":
             if not self._require_action_header("overlay:render"):
                 return
@@ -313,7 +459,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 options = self._read_json_body()
                 if not isinstance(options, dict) or set(options) - {"kind", "text", "background"}:
                     raise ValueError("Provide overlay type, optional text and background.")
-                html = render_overlay(options.get("kind"), options.get("text"), options.get("background", "dark"))
+                html = render_overlay(options.get("kind"), options.get("text"), options.get("background"))
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -362,6 +508,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("JSON body must be an object")
                 created = self.registry.register(payload)
+            except ServerRegistryError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -434,7 +583,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise ValueError("JSON body must be an object")
                 existing = self._load_setup()
-                base = existing or SetupConfig()
+                base = existing or SetupConfig(stream_key=generate_stream_key())
                 updated = apply_setup_update(base, payload)
                 self.setup_store.save(updated)
                 self.state_service.external_update("setup.saved", "Setup settings saved.")
@@ -508,14 +657,23 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 else:
                     self._send_json(200, {"obs_password": config.obs_password})
                 return
-            if action == "relay":
+            if action in ("relay", "phone-relay"):
                 config = self._load_setup()
                 if config is None:
                     self._send_json(404, {"error": "no saved setup"})
                     return
+                phone_ip = None
+                if action == "phone-relay":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 512 or config.deployment != "local":
+                        raise ValueError("Use a local relay and supply one phone address.")
+                    body = self._read_json_body()
+                    if not isinstance(body, dict) or set(body) != {"phone_ip"} or not isinstance(body["phone_ip"], str):
+                        raise ValueError("Provide the phone's Wi-Fi or VPN address.")
+                    phone_ip = body["phone_ip"]
                 self._send_json(
                     200,
-                    {"filename": "mediamtx.yml", "yaml": render_relay_yaml(config)},
+                    {"filename": "mediamtx.yml", "yaml": render_relay_yaml(config, phone_ip=phone_ip)},
                 )
                 return
             self._send_json(404, {"error": "unknown setup endpoint"})
@@ -543,6 +701,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             except KeyError:
                 self._send_json(404, {"error": "server not found"})
                 return
+            except ServerRegistryError as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -562,7 +723,11 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if not server_id:
                 self._send_json(400, {"error": "server id is required"})
                 return
-            deleted = self.registry.delete(server_id)
+            try:
+                deleted = self.registry.delete(server_id)
+            except (ServerRegistryError, OSError) as exc:
+                self._send_json(500, {"error": str(exc)})
+                return
             if not deleted:
                 self._send_json(404, {"error": "server not found"})
                 return
@@ -581,6 +746,7 @@ def create_server(
     *,
     registry_path: str | Path | None = None,
     alert_path: str | Path | None = None,
+    analytics_path: str | Path | None = None,
     setup_path: str | Path | None = None,
     state_path: str | Path | None = None,
     state_service: Optional[DashboardState] = None,
@@ -590,8 +756,12 @@ def create_server(
     heartbeat_seconds: float = 10.0,
     obs_stale_after: float = 30.0,
     auth_token: Optional[str] = None,
+    overlay_token: Optional[str] = None,
+    allowed_hosts: Iterable[str] = (),
 ) -> DashboardHTTPServer:
     """Create the dashboard HTTP server bound to host/port (port 0 = ephemeral)."""
+    configured_hosts = {_host_name(value) for value in (host, *allowed_hosts)}
+    configured_hosts.difference_update({"0.0.0.0", "::"})
     registry = ServerRegistry(registry_path)
     alert_store = AlertStore(alert_path)
     setup_store = SetupStore(setup_path)
@@ -608,23 +778,39 @@ def create_server(
             obs_stale_after=obs_stale_after,
         )
     handler = functools.partial(DashboardHandler, directory=str(WEB_DIR))
-    server = DashboardHTTPServer((host, port), handler)
+    server_class = DashboardIPv6HTTPServer if ":" in host else DashboardHTTPServer
+    server = server_class((host, port), handler)
+    server.allowed_hosts = frozenset(configured_hosts)
     server.server_registry = registry  # type: ignore[attr-defined]
     server.alert_store = alert_store  # type: ignore[attr-defined]
+    server.analytics_path = analytics_path  # type: ignore[attr-defined]
     server.setup_store = setup_store  # type: ignore[attr-defined]
     server.state_service = state_service  # type: ignore[attr-defined]
     server.auth_token = auth_token  # type: ignore[attr-defined]
+    server.overlay_token = overlay_token  # type: ignore[attr-defined]
+    if not server.instance_id:
+        server.instance_id = secrets.token_hex(16)
     if auto_monitor:
         state_service.start_monitor(interval=monitor_interval)
     return server
 
 
+def _default_analytics_path():
+    try:
+        return Path.home() / ".streamkit" / "analytics.db"
+    except RuntimeError:
+        return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="streamkit dashboard", description="Serve the local streamkit dashboard")
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--allowed-host", action="append", default=[], metavar="HOST",
+                        help="Accept an additional browser-facing host name or IP (repeatable, without port)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--registry-path", default=None, help="Path to local server registry JSON file")
     parser.add_argument("--alert-path", default=None, help="Path to local alert store JSON file")
+    parser.add_argument("--analytics-path", default=None, help="Path to local session analytics SQLite database (default: ~/.streamkit/analytics.db)")
     parser.add_argument("--setup-path", default=None, help="Path to local setup config JSON file")
     parser.add_argument("--state-path", default=None, help="Path to local dashboard state JSON file")
     parser.add_argument("--tls-cert", default=None, help="TLS certificate PEM file for HTTPS")
@@ -634,9 +820,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: dashboard assets not found at {WEB_DIR}", file=sys.stderr)
         return 1
     auth_token = os.environ.get("STREAMKIT_DASHBOARD_TOKEN", "").strip() or None
+    overlay_token = os.environ.get("STREAMKIT_OVERLAY_TOKEN", "").strip() or None
     non_loopback = args.host not in _LOOPBACK_HOSTS
     if auth_token is not None and len(auth_token) < 16:
         print("error: STREAMKIT_DASHBOARD_TOKEN must be at least 16 characters", file=sys.stderr)
+        return 2
+    if overlay_token is not None and len(overlay_token) < 16:
+        print("error: STREAMKIT_OVERLAY_TOKEN must be at least 16 characters", file=sys.stderr)
+        return 2
+    if (
+        overlay_token is not None
+        and auth_token is not None
+        and hmac.compare_digest(overlay_token.encode("utf-8"), auth_token.encode("utf-8"))
+    ):
+        print("error: STREAMKIT_OVERLAY_TOKEN must differ from STREAMKIT_DASHBOARD_TOKEN", file=sys.stderr)
         return 2
     if non_loopback and not auth_token:
         print(
@@ -653,10 +850,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             args.port,
             registry_path=args.registry_path,
             alert_path=args.alert_path,
+            analytics_path=args.analytics_path or _default_analytics_path(),
             setup_path=args.setup_path,
             state_path=args.state_path,
             auto_monitor=True,
             auth_token=auth_token,
+            overlay_token=overlay_token,
+            allowed_hosts=args.allowed_host,
         )
         tls_enabled = False
         if args.tls_cert and args.tls_key:
@@ -677,6 +877,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+    if ":" in host:
+        host = f"[{host}]"
     print(f"streamkit dashboard: {scheme}://{host}:{port}/", flush=True)
     try:
         server.serve_forever()

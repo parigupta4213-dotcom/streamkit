@@ -513,6 +513,72 @@ class RelayMonitorTests(unittest.TestCase):
             closed = RelayMonitor(timeout=0.2).probe(SetupConfig(deployment="local", api_port=unused_port()), 105.0)
             self.assertEqual(closed["status"], "unavailable")
 
+    def test_tunnel_monitoring_opt_in_source_and_clears_stale_rates_on_move_or_disconnect(self):
+        with self.assertRaises(ValueError):
+            SetupConfig(deployment="vps", tunnel_monitoring=True)
+        with self.assertRaises(ValueError):
+            SetupConfig(deployment="vps", tunnel_monitoring="yes", tunnel_api_port=19997)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            SetupConfig(deployment="vps", tunnel_monitoring=True, tunnel_api_port=70000)
+
+        default_remote = SetupConfig(deployment="vps")
+        self.assertFalse(default_remote.tunnel_monitoring)
+        self.assertIsNone(default_remote.tunnel_api_port)
+
+        with FakeMediaMTXApi() as stub_a, FakeMediaMTXApi() as stub_b:
+            self.assertNotEqual(stub_a.port, stub_b.port)
+            monitor = RelayMonitor(timeout=1)
+            cfg_a = SetupConfig(
+                deployment="vps",
+                advertise_host="private-relay.internal",
+                stream_key="tunnel-secret-key",
+                tunnel_monitoring=True,
+                tunnel_api_port=stub_a.port,
+                low_bitrate_kbps=1000.0,
+            )
+            stub_a.payload = {"items": [{"name": "tunnel-secret-key", "ready": True, "bytesReceived": 100_000, "bytesSent": 50_000}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=200.0):
+                first = monitor.probe(cfg_a, 200.0)
+            self.assertEqual(first["status"], "measured")
+            self.assertEqual(first["source"], "Local SSH tunnel")
+            self.assertEqual(first["api_url"], f"http://127.0.0.1:{stub_a.port}/v3/paths/list")
+            self.assertNotIn("private-relay.internal", json.dumps(first))
+            self.assertNotIn("tunnel-secret-key", json.dumps(first))
+
+            stub_a.payload = {"items": [{"name": "tunnel-secret-key", "ready": True, "bytesReceived": 350_000, "bytesSent": 150_000}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=201.0):
+                live = monitor.probe(cfg_a, 201.0)
+            self.assertEqual(live["bitrate_kbps"], 2000.0)
+            self.assertEqual(live["quality"]["status"], "stable")
+            self.assertEqual(live["source"], "Local SSH tunnel")
+
+            # Moving the tunnel to a different loopback port clears stale rates and requires fresh samples.
+            cfg_b = SetupConfig(
+                deployment="vps",
+                advertise_host="private-relay.internal",
+                stream_key="tunnel-secret-key",
+                tunnel_monitoring=True,
+                tunnel_api_port=stub_b.port,
+                low_bitrate_kbps=1000.0,
+            )
+            stub_b.payload = {"items": [{"name": "tunnel-secret-key", "ready": True, "bytesReceived": 999_000, "bytesSent": 500_000}]}
+            with mock.patch("streamkit.state.time.monotonic", return_value=202.0):
+                moved = monitor.probe(cfg_b, 202.0)
+            self.assertEqual(moved["status"], "measured")
+            self.assertIsNone(moved["bitrate_kbps"])
+            self.assertEqual(moved["quality"]["status"], "measuring")
+            self.assertEqual(moved["api_url"], f"http://127.0.0.1:{stub_b.port}/v3/paths/list")
+
+            # Disconnecting the tunnel clears stale rates and reports a helpful unavailable state.
+            stub_b.fail = True
+            disconnected = monitor.probe(cfg_b, 203.0)
+            self.assertEqual(disconnected["status"], "unavailable")
+            self.assertEqual(disconnected["error_code"], "tunnel_unreachable")
+            self.assertEqual(disconnected["source"], "Local SSH tunnel")
+            self.assertIsNone(disconnected["bitrate_kbps"])
+            self.assertIn(str(stub_b.port), disconnected["note"])
+            self.assertEqual(monitor._previous, {})
+
 
 if __name__ == "__main__":
     unittest.main()

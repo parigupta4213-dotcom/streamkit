@@ -1,5 +1,10 @@
 # OBS configuration
 
+## Receive a phone feed in OBS
+
+For a relay on the OBS computer, use the optional [StreamKit Phone plugin for Windows x64](../../plugins/obs/README.md) with OBS 32.2.2. **Tools → StreamKit: Add phone input** creates a local SRT Media Source in the current scene. You can also add a Media Source manually with the local read URL. Keep the platform destination in OBS. The custom RTMP output instructions below are for sending from OBS to a relay, the opposite direction.
+
+
 Connect OBS Studio to your StreamKit relay and to the dashboard's setup checks.
 
 ## 1. Enable the OBS WebSocket server
@@ -30,15 +35,27 @@ Open **Library → Overlays** and choose **Warnings only** or **Warnings and liv
 
 1. Copy the Browser Source URL.
 2. On the machine running StreamKit, add a **Browser** source above your video in OBS. Leave **Local file** unchecked and paste the URL.
-3. Set the size to **400 × 100** and position the source on the canvas. You can reuse the same source in landscape and portrait scenes.
+3. Match the source to the OBS canvas, for example **1920 ? 1080** for landscape or **1080 ? 1920** for portrait. Choose **Transform ? Fit to screen**. If you previously used a 400 ? 100 source, resize it and reset its placement so the text is centered on the full frame.
 
-The overlay uses the configured bitrate threshold and real MediaMTX ingest measurements. It shows **Low bitrate** after about four seconds of sustained low readings and **No signal** when the relay confirms no input. Warnings only becomes transparent when the connection recovers. With missing or stale telemetry the overlay clears itself. A separate Browser Source in a BRB scene can show the full-screen fallback below.
+**Warnings only** shows white text at the bottom center over transparent video. **Low Bitrate** appears after roughly four seconds below your configured threshold. **No Signal** appears when the relay confirms a disconnect. The text disappears on recovery or when measurements go stale. Choose **Warnings and live bitrate** to include the measured rate.
 
-![OBS capture of the live overlay showing Low bitrate and 628 kbps](../assets/connection-overlay-low.png)
+![Low Bitrate text centered near the bottom of an example street scene](../assets/connection-overlay-text.jpg)
 
-![OBS capture of the live overlay showing No signal](../assets/connection-overlay-offline.png)
+Chromium preview with an RTMP test signal. The example photo is [Shibuya crossing by Syced](https://commons.wikimedia.org/wiki/File:Shibuya_crossing_%2812214%29.jpg) ([CC0](https://creativecommons.org/publicdomain/zero/1.0/)). The photo is only used in this guide. The [earlier OBS check](https://github.com/saftman/streamkit/pull/168) used the previous layout.
 
-Keep StreamKit and MediaMTX running on the OBS machine. The live overlay expects a loopback dashboard without dashboard-token authentication. Use the standalone overlays below with a token-protected dashboard, and keep authentication enabled on remote dashboards.
+For a local dashboard without a token, keep StreamKit and MediaMTX running on the OBS machine and use the copied URL.
+
+For a token-protected or remote dashboard, start StreamKit with a separate read-only overlay token. It must be at least 16 characters and different from the dashboard token. For example, over HTTPS:
+
+```bash
+STREAMKIT_DASHBOARD_TOKEN=replace-with-a-long-random-token \
+STREAMKIT_OVERLAY_TOKEN=replace-with-a-different-long-random-token \
+streamkit dashboard --host 0.0.0.0 --tls-cert cert.pem --tls-key key.pem
+```
+
+Use HTTPS or a trusted TLS tunnel for remote connections, because the overlay token protects access to live status. In **Library → Overlays**, enter the same overlay token in **Overlay access token** and copy the Browser Source URL. The token is stored in the URL fragment (`#token=...`), so the page request does not include it. The overlay sends it in the `X-Streamkit-Overlay-Token` header only to the read-only status endpoint. Never put the dashboard token, an ingest key or the OBS password in the Browser Source URL.
+
+The overlay still shows only **Low bitrate**, recovery and **No signal**. It cannot call dashboard-control APIs or read detailed monitoring responses. To disable overlay access, remove `STREAMKIT_OVERLAY_TOKEN` and restart StreamKit. Existing Browser Source URLs then stop receiving measurements. Local Browser Source URLs and standalone HTML overlays work as before.
 
 ## Add a standalone browser overlay
 
@@ -46,7 +63,7 @@ On the main branch, open **Library → Overlays** in StreamKit. Choose **Be righ
 
 1. In the OBS scene where the overlay should appear, add a **Browser** source.
 2. Select **Local file** and choose the downloaded file.
-3. Use **1920 × 1080** for landscape or **1080 × 1920** for portrait. Place the Browser source above the video source. The transparent preset shows the video around the message card.
+3. Use **1920 × 1080** for landscape or **1080 × 1920** for portrait. Place the Browser source above the video source. The Low bitrate preset places text at the bottom center with a transparent background by default. Choose a dark background only for a full-screen interruption.
 
 The file uses local fonts and needs no server, credentials or network. The selected scene and source visibility determine when it appears.
 
@@ -75,6 +92,22 @@ To import and verify the default collection in OBS Studio on Windows:
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Windows (64-bit) | OBS Studio 33.0.3 | `text_gdiplus_v2` | Pass (`Live`, `BRB`) | Pass (`StreamKit local preview` rendered) | None | Pass (collection & scenes retained) | **Tested** |
 | macOS / Linux | Any | `text_ft2_source_v2` | — | — | — | — | **Untested** |
+
+### Portable OBS Studio on Windows (x64)
+
+To prepare an isolated portable OBS Studio instance (`33.0.3`) with `portable_mode.txt`, a disposable `StreamKit` profile, and `Live`, `Low bitrate`, and `BRB` scenes without touching your existing `%APPDATA%\obs-studio` settings:
+
+```bash
+streamkit setup portable-obs --dest C:\OBS-Portable
+```
+
+To use an already downloaded official Windows x64 ZIP instead of downloading:
+
+```bash
+streamkit setup portable-obs --dest C:\OBS-Portable --zip-path C:\Downloads\OBS-Studio-33.0.3-Windows-x64.zip
+```
+
+StreamKit verifies the published SHA-256 checksum before extraction, rejects unsafe archive paths, never stores stream keys or Twitch credentials, and keeps OBS WebSocket disabled/loopback-only by default. If you move the portable folder to a new path, keep `portable_mode.txt` next to `bin\64bit\obs64.exe` and verify that the `StreamKit Connection Overlay` browser source points to your local StreamKit dashboard URL (or `config\obs-studio\StreamKit-overlay-fallback.html` when telemetry is offline). Pass `--launch` only when you intentionally want to open portable OBS after setup.
 
 ![Cropped OBS Studio 33.0.3 BRB scene preview on Windows](../screenshots/obs-brb-windows-preview.png)
 

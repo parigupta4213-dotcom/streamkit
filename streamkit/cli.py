@@ -6,16 +6,43 @@ import argparse
 import getpass
 import json
 import math
+import os
+import queue
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from .encoders import VERIFIED_ON, get_encoder_profile, list_encoder_profiles, profiles_for_ingest
 from .ingest import mask_ingest, parse_ingest
+from .mediamtx import (
+    DEFAULT_MEDIAMTX_URL,
+    DEFAULT_TIMEOUT_S,
+    MediaMTXClient,
+    format_mediamtx_summary,
+)
+from .mediamtx_manager import (
+    MEDIAMTX_VERSION,
+    MediaMTXManagerError,
+    configure_mediamtx,
+    install_mediamtx,
+    mediamtx_status,
+    start_mediamtx,
+    stop_mediamtx,
+)
 from .obs import brb_scene_collection
+from .portable_obs import (
+    DEFAULT_DASHBOARD_URL,
+    OBS_PORTABLE_SHA256,
+    OBS_PORTABLE_ZIP_URL,
+    PortableObsError,
+    launch_portable_obs,
+    prepare_portable_obs,
+)
 from .overlays import BACKGROUNDS, OVERLAYS, render_overlay
-from .presets import check_ceiling, recommend_portrait_preset, recommend_preset
+from .presets import check_ceiling, recommend_portrait_preset, recommend_preset, recommend_square_preset
 from .relay_config import load_relay_spec, relay_summary, write_mediamtx_config
 from .setup import (
     DEPLOYMENTS,
@@ -57,32 +84,150 @@ def _parse_heartbeat_line(line: str, lineno: int) -> Tuple[float, bool]:
     raise ValueError(f"line {lineno}: invalid status {parts[1]!r}")
 
 
+def _update_watchdog(
+    dog: StreamWatchdog, line: str, lineno: int, *, arrival_time: float | None = None
+) -> None:
+    stripped = line.strip()
+    if not stripped:
+        return
+    timestamp, ok = _parse_heartbeat_line(stripped, lineno)
+    action = dog.update(timestamp, ok, arrival_time=arrival_time)
+    if action is not None:
+        print(action, flush=arrival_time is not None)
+
+
+def _watchdog_with_silence(dog: StreamWatchdog) -> None:
+    messages = queue.Queue()
+    next_line = threading.Event()
+    stopped = threading.Event()
+    stdin = sys.stdin
+
+    def read_lines() -> None:
+        try:
+            for line in stdin:
+                messages.put(line)
+                # Let the caller validate the line before starting another read.
+                next_line.wait()
+                next_line.clear()
+                if stopped.is_set():
+                    return
+        except (ValueError, OSError) as exc:
+            messages.put(exc)
+        else:
+            messages.put(None)
+
+    threading.Thread(target=read_lines, daemon=True).start()
+    lineno = 0
+    try:
+        while True:
+            deadline = dog.silence_deadline
+            timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if timeout is not None:
+                timeout = min(timeout, threading.TIMEOUT_MAX)
+            try:
+                line = messages.get(timeout=timeout)
+            except queue.Empty:
+                line = ""
+            # Sample both deadlines and arrivals on the consumer thread. A
+            # producer preempted before put() cannot rewind this clock.
+            arrival_time = time.monotonic()
+            if line is None:
+                return
+            if isinstance(line, Exception):
+                raise line
+            action = dog.check_silence(arrival_time)
+            if action is not None:
+                print(action, flush=True)
+            if line:
+                lineno += 1
+                _update_watchdog(dog, line, lineno, arrival_time=arrival_time)
+                next_line.set()
+    finally:
+        stopped.set()
+        next_line.set()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="streamkit", description="Offline helpers for IRL streaming and OBS")
     parser.add_argument("--version", action="version", version=f"streamkit {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_parse = sub.add_parser("parse", help="validate an ingest URL and print its parts")
-    p_parse.add_argument("url")
+    p_parse.add_argument("url", nargs="?")
     p_parse.add_argument("--mask", action="store_true", help="mask the stream key or streamid in JSON")
+    p_parse.add_argument("--batch", metavar="FILE", help="read one URL per line from FILE (or - for stdin) and print JSON Lines; secrets are masked")
 
     p_mask = sub.add_parser("mask", help="mask the stream key or passphrase in an ingest URL")
-    p_mask.add_argument("url")
+    p_mask.add_argument("url", nargs="?")
+    p_mask.add_argument("--batch", metavar="FILE", help="read one URL per line from FILE (or - for stdin) and print JSON Lines")
 
     p_diagnose = sub.add_parser("diagnose", help="check the local installation without reading setup")
     p_diagnose.add_argument("--json", action="store_true", help="write a machine-readable report")
 
+    p_connect = sub.add_parser("connect", help="detect usable local, LAN, remote, VPN and relay connection modes")
+    p_connect.add_argument("--config", default=None, help="path to the setup config JSON file")
+    p_connect.add_argument("--json", action="store_true", help="write a machine-readable report")
+    p_connect.add_argument(
+        "--probe-public-ip",
+        action="store_true",
+        help="opt-in: look up the public IP through an IP echo service",
+    )
+    p_connect.add_argument("--public-host", default=None, help="public IP or dynamic DNS name that reaches this computer")
+    p_connect.add_argument("--vpn-host", default=None, help="address the phone reaches after connecting WireGuard")
+    p_connect.add_argument("--relay-host", default=None, help="optional self-hosted relay host name or IP")
+    p_connect.add_argument(
+        "--scenario",
+        choices=("auto", "local", "lan", "remote"),
+        default="auto",
+        help="choose which connection path to recommend",
+    )
+    p_connect.add_argument(
+        "--reveal",
+        action="store_true",
+        help="include the real stream key in encoder URLs (keep the output private)",
+    )
+
+    p_manage = sub.add_parser("manage", help="install, configure and manage a local MediaMTX relay")
+    manage_sub = p_manage.add_subparsers(dest="manage_command", required=True)
+    p_m_install = manage_sub.add_parser("install", help="download, verify and extract MediaMTX")
+    p_m_install.add_argument("--dir", default=None, help="install directory (default: ~/.streamkit/mediamtx)")
+    p_m_install.add_argument("--version", default=MEDIAMTX_VERSION)
+    p_m_install.add_argument("--force", action="store_true", help="replace an existing installation")
+    p_m_configure = manage_sub.add_parser("configure", help="write the MediaMTX relay config from saved setup")
+    p_m_configure.add_argument("--config", default=None, help="path to the setup config JSON file")
+    p_m_configure.add_argument("--out", required=True, help="path for the generated MediaMTX YAML")
+    p_m_configure.add_argument("--phone-ip", help="restrict SRT publishing to one private phone IP and reading to local OBS")
+    p_m_configure.add_argument("--force", action="store_true", help="overwrite --out if it exists")
+    p_m_start = manage_sub.add_parser("start", help="start MediaMTX in the background")
+    p_m_start.add_argument("--binary", default=None, help="path to the mediamtx binary (default: managed install folder)")
+    p_m_start.add_argument("--config", required=True, help="path to the generated MediaMTX YAML")
+    p_m_start.add_argument("--pid-file", default=None, help="PID file (default: ~/.streamkit/mediamtx/mediamtx.pid)")
+    p_m_start.add_argument("--log-file", default=None, help="log file (default: ~/.streamkit/mediamtx/mediamtx.log)")
+    p_m_start.add_argument("--api-port", type=int, default=9997)
+    p_m_start.add_argument("--timeout", type=float, default=8.0, help="seconds to wait for the local API")
+    p_m_stop = manage_sub.add_parser("stop", help="stop the managed MediaMTX process")
+    p_m_stop.add_argument("--pid-file", default=None)
+    p_m_status = manage_sub.add_parser("status", help="show whether managed MediaMTX is running")
+    p_m_status.add_argument("--pid-file", default=None)
+    p_m_status.add_argument("--api-port", type=int, help="override the recorded API port")
+
     p_overlay = sub.add_parser("overlay", help="generate an offline OBS Browser Source overlay")
     p_overlay.add_argument("kind", choices=OVERLAYS)
     p_overlay.add_argument("--text", help="custom headline")
-    p_overlay.add_argument("--background", choices=BACKGROUNDS, default="dark")
+    p_overlay.add_argument("--background", choices=BACKGROUNDS, help="defaults to transparent for lowbitrate, dark otherwise")
     p_overlay.add_argument("--out", type=Path, help="write HTML to a file instead of stdout")
 
-    p_presets = sub.add_parser("presets", help="recommend bitrate settings for a resolution and fps")
+    p_presets = sub.add_parser(
+        "presets",
+        help="recommend bitrate settings for a resolution and fps",
+        description="Suggest bitrate targets for a resolution and fps. Presets are general encoder targets, not platform guarantees.",
+    )
     p_presets.add_argument("height", type=int)
     p_presets.add_argument("fps", type=int)
     p_presets.add_argument("--max-kbps", type=int, default=None)
-    p_presets.add_argument("--portrait", action="store_true", help="recommend a vertical (portrait) preset")
+    orientation = p_presets.add_mutually_exclusive_group()
+    orientation.add_argument("--portrait", action="store_true", help="recommend a vertical (portrait) preset")
+    orientation.add_argument("--square", action="store_true", help="recommend a square 1080 x 1080 preset")
 
     p_brb = sub.add_parser("brb", help="generate a minimal OBS scene collection with a BRB scene")
     p_brb.add_argument("--text", default="Be right back")
@@ -97,6 +242,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dash = sub.add_parser("dashboard", help="serve the local web dashboard")
     p_dash.add_argument("--host", default="127.0.0.1")
+    p_dash.add_argument("--allowed-host", action="append", default=[], metavar="HOST",
+                        help="accept an additional browser-facing host name or IP (repeatable, without port)")
     p_dash.add_argument("--port", type=int, default=8765)
     p_dash.add_argument("--setup-path", default=None, help="path to local setup config JSON file")
     p_dash.add_argument("--registry-path", default=None, help="path to local server registry JSON file")
@@ -108,6 +255,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_watchdog = sub.add_parser("watchdog", help="read heartbeat lines from stdin and print BRB actions")
     p_watchdog.add_argument("--drop-after", type=float, default=5.0, help="seconds down before show_brb")
     p_watchdog.add_argument("--recover-after", type=float, default=3.0, help="seconds healthy before hide_brb")
+    p_watchdog.add_argument("--silence-timeout", type=float, metavar="SECONDS",
+                            help="show BRB when an open heartbeat stream falls silent after a heartbeat")
 
     p_relay = sub.add_parser("relay", help="render a MediaMTX SRT/RTMP relay config from a JSON spec")
     p_relay.add_argument("spec", help="path to a JSON relay specification")
@@ -119,12 +268,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_relay.add_argument("--force", action="store_true", help="overwrite --out if it already exists")
 
     p_encoders = sub.add_parser("encoders", help="show documented IRL encoder compatibility profiles")
-    p_encoders.add_argument("key", nargs="?", default=None, help="encoder profile key (for example obs, moblin, larix, belabox)")
+    p_encoders.add_argument("key", nargs="?", default=None, help="encoder profile key (for example obs, moblin, larix, irlpro, belabox)")
     p_encoders.add_argument(
         "--ingest",
         default=None,
         help="only show encoders that publish this protocol directly to the relay (rtmp or srt)",
     )
+
+    p_mediamtx = sub.add_parser("mediamtx", help="inspect MediaMTX v3 paths, SRT and RTMP connections")
+    p_mediamtx.add_argument(
+        "--url",
+        default=DEFAULT_MEDIAMTX_URL,
+        help=f"MediaMTX API base URL (default: {DEFAULT_MEDIAMTX_URL})",
+    )
+    p_mediamtx.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="request timeout in seconds")
+    p_mediamtx.add_argument("--page", type=int, default=None, help="fetch only this 0-based page index")
+    p_mediamtx.add_argument("--items-per-page", type=int, default=None, help="itemsPerPage query parameter")
+    p_mediamtx.add_argument("--json", action="store_true", help="output normalized JSON")
+    p_mediamtx.add_argument("target", choices=("paths", "srt", "rtmp"), help="resource to inspect")
 
     p_setup = sub.add_parser("setup", help="guided first-run setup, verification and diagnostics")
     setup_sub = p_setup.add_subparsers(dest="setup_command", required=True)
@@ -157,7 +318,106 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup_relay.add_argument("--config", default=None, help="path to the setup config JSON file")
     p_setup_relay.add_argument("--out", required=True, help="path for the generated MediaMTX YAML")
     p_setup_relay.add_argument("--force", action="store_true", help="overwrite --out if it already exists")
+
+    p_portable_obs = setup_sub.add_parser(
+        "portable-obs",
+        help="prepare an isolated portable OBS Studio instance on Windows x64",
+    )
+    p_portable_obs.add_argument("--dest", required=True, help="isolated destination folder for portable OBS")
+    p_portable_obs.add_argument("--zip-path", default=None, help="use an already downloaded local OBS ZIP")
+    p_portable_obs.add_argument("--download-url", default=OBS_PORTABLE_ZIP_URL, help="OBS Windows x64 ZIP URL")
+    p_portable_obs.add_argument("--sha256", default=OBS_PORTABLE_SHA256, help="expected 64-char SHA-256 hex digest")
+    p_portable_obs.add_argument("--dashboard-url", default=DEFAULT_DASHBOARD_URL, help="local StreamKit dashboard URL")
+    p_portable_obs.add_argument("--force", action="store_true", help="replace an existing non-empty destination")
+    p_portable_obs.add_argument("--retries", type=int, default=2, help="download retry attempts")
+    p_portable_obs.add_argument("--launch", action="store_true", help="intentionally launch portable OBS after setup")
     return parser
+
+
+def _print_connect_report(report: Dict[str, Any]) -> None:
+    print("StreamKit Connect")
+    detected = report["detected"]
+    addresses = detected["local_addresses"]
+    print("Local IPv4: " + (", ".join(addresses["ipv4"]) or "none detected"))
+    print("Local IPv6: " + (", ".join(addresses["ipv6"]) or "none detected"))
+    public = detected["public_ip"]
+    if public["status"] == "ok":
+        print(f"Public IP: {public['address']} (via {public['source']})")
+    else:
+        print("Public IP: " + str(public.get("reason") or public["status"]))
+    nat = detected["nat"]
+    if nat.get("suspected_cgnat") is True:
+        print("NAT: CGNAT suspected (100.64.0.0/10)")
+    elif nat.get("suspected_cgnat") is False:
+        print("NAT: no carrier-grade NAT range detected")
+    deps = detected["dependencies"]
+    print("Dependencies: " + ", ".join(f"{name}={info['status']}" for name, info in deps.items()))
+    recommended = report["recommended"]
+    print(f"Recommended mode: {recommended}")
+    for mode in report["modes"]:
+        print(f"  [{mode['status']}] {mode['label']}: {mode['reason']}")
+    chosen = next(m for m in report["modes"] if m["mode"] == recommended)
+    encoder = chosen.get("encoder")
+    if encoder:
+        print(f"Encoder host ({recommended}): {encoder['host']}")
+        print(f"  SRT:  {encoder['srt_url']}")
+        print(f"  RTMP: {encoder['rtmp_url']}")
+        if not report.get("secrets_included"):
+            print("  Stream key is masked. Add --reveal to print the real encoder URL.")
+    print("Next steps:")
+    for step in report["next_steps"]:
+        print(f"  - {step}")
+
+
+def _manage_paths(args: argparse.Namespace) -> Tuple[Path, Path]:
+    data_dir = Path.home() / ".streamkit" / "mediamtx"
+    pid_file = Path(args.pid_file).expanduser() if getattr(args, "pid_file", None) else data_dir / "mediamtx.pid"
+    log_file = Path(args.log_file).expanduser() if getattr(args, "log_file", None) else data_dir / "mediamtx.log"
+    return pid_file, log_file
+
+
+def _run_manage_command(args: argparse.Namespace) -> int:
+    command = args.manage_command
+    if command == "install":
+        target = Path(args.dir).expanduser() if args.dir else Path.home() / ".streamkit" / "mediamtx"
+        result = install_mediamtx(target, version=args.version, force=args.force)
+        print(json.dumps(result, indent=2))
+        return 0
+    if command == "configure":
+        store = _setup_store(args.config)
+        config = _load_setup_or_fail(store)
+        if args.phone_ip is not None:
+            if config.deployment != "local":
+                raise ValueError("Phone input requires a relay on the OBS computer")
+            target = write_mediamtx_config(config.relay_config(), args.out, force=args.force, phone_ip=args.phone_ip)
+        else:
+            target = configure_mediamtx(config, args.out, force=args.force)
+        print(json.dumps({"config_path": str(target)}, indent=2))
+        return 0
+    pid_file, log_file = _manage_paths(args)
+    if command == "start":
+        binary = (
+            Path(args.binary).expanduser()
+            if args.binary
+            else Path.home() / ".streamkit" / "mediamtx" / ("mediamtx.exe" if os.name == "nt" else "mediamtx")
+        )
+        result = start_mediamtx(
+            binary,
+            args.config,
+            pid_file=pid_file,
+            log_file=log_file,
+            api_port=args.api_port,
+            startup_timeout=args.timeout,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
+    if command == "stop":
+        print(json.dumps(stop_mediamtx(pid_file), indent=2))
+        return 0
+    if command == "status":
+        print(json.dumps(mediamtx_status(pid_file, api_port=args.api_port), indent=2))
+        return 0
+    raise ValueError(f"unknown manage command: {command!r}")
 
 
 # -- setup CLI helpers ------------------------------------------------------
@@ -582,7 +842,70 @@ def _run_setup_command(args: argparse.Namespace) -> int:
         target = write_setup_relay(config, args.out, force=args.force)
         print(json.dumps({"config_path": str(target)}, indent=2))
         return 0
+    if command == "portable-obs":
+        result = prepare_portable_obs(
+            args.dest,
+            zip_path=args.zip_path,
+            download_url=args.download_url,
+            expected_sha256=args.sha256,
+            dashboard_url=args.dashboard_url,
+            force=args.force,
+            retries=args.retries,
+        )
+        if args.launch:
+            proc = launch_portable_obs(args.dest, confirm=True)
+            result["launched_pid"] = proc.pid
+        print(json.dumps(result, indent=2))
+        return 0
     raise ValueError(f"unknown setup command: {command!r}")
+
+
+def _batch_lines(source: str):
+    def entries(stream):
+        for lineno, raw in enumerate(stream, 1):
+            line = raw.strip()
+            if line:
+                yield lineno, line
+
+    if source == "-":
+        yield from entries(sys.stdin)
+        return
+    with open(source, "r", encoding="utf-8", errors="replace") as stream:
+        yield from entries(stream)
+
+
+def _run_batch(command: str, source: str) -> int:
+    """Process one URL per line and print one JSON object per non-empty line.
+
+    Errors never include the line's text or parser details that may contain a
+    secret. Exit code: 0 if every line succeeded, 1 if any line failed.
+    """
+    ok = failed = 0
+    try:
+        for lineno, line in _batch_lines(source):
+            if command == "parse":
+                try:
+                    parsed = parse_ingest(mask_ingest(line))
+                except ValueError:
+                    entry, passed = {"line": lineno, "ok": False, "error": "invalid ingest URL"}, False
+                else:
+                    entry, passed = {"line": lineno, "ok": True, "data": parsed.to_dict()}, True
+            else:
+                try:
+                    masked = mask_ingest(line)
+                except ValueError:
+                    entry, passed = {"line": lineno, "ok": False, "error": "invalid ingest URL"}, False
+                else:
+                    entry, passed = {"line": lineno, "ok": True, "masked": masked}, True
+            print(json.dumps(entry))
+            if passed:
+                ok += 1
+            else:
+                failed += 1
+    except OSError as exc:
+        raise ValueError(f"cannot read batch input {source!r}: {exc.strerror or exc}") from None
+    print(f"batch: {ok} ok, {failed} failed", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -597,6 +920,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .server import main as serve_dashboard
 
         serve = ["--host", args.host, "--port", str(args.port)]
+        for allowed_host in args.allowed_host:
+            serve.extend(["--allowed-host", allowed_host])
         if args.setup_path:
             serve.extend(["--setup-path", args.setup_path])
         if args.registry_path:
@@ -613,6 +938,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.command == "setup":
             return _run_setup_command(args)
+        elif args.command == "connect":
+            from .connect import build_connect_report
+
+            store = _setup_store(args.config)
+            config = store.load()
+            if args.config and config is None:
+                raise ValueError(f"no setup config found at {store.path}")
+            report = build_connect_report(
+                config,
+                probe_public_ip=args.probe_public_ip,
+                public_host=args.public_host,
+                vpn_host=args.vpn_host,
+                relay_host=args.relay_host,
+                scenario=args.scenario,
+                reveal=args.reveal,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2))
+            else:
+                _print_connect_report(report)
+            return 0
+        elif args.command == "manage":
+            return _run_manage_command(args)
         if args.command == "diagnose":
             from .diagnostics import build_installation_report
 
@@ -630,6 +978,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print("error: installation checks failed. Reinstall StreamKit from the official release or source.", file=sys.stderr)
                 return 2
         elif args.command == "parse":
+            if (args.url is None) == (args.batch is None):
+                raise ValueError("provide an ingest URL or --batch FILE")
+            if args.batch is not None:
+                return _run_batch("parse", args.batch)
             try:
                 parsed = parse_ingest(mask_ingest(args.url) if args.mask else args.url)
             except ValueError:
@@ -639,6 +991,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise
             print(json.dumps(parsed.to_dict(), indent=2))
         elif args.command == "mask":
+            if (args.url is None) == (args.batch is None):
+                raise ValueError("provide an ingest URL or --batch FILE")
+            if args.batch is not None:
+                return _run_batch("mask", args.batch)
             print(mask_ingest(args.url))
         elif args.command == "overlay":
             overlay = render_overlay(args.kind, args.text, args.background)
@@ -649,7 +1005,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print(overlay, end="")
         elif args.command == "presets":
-            preset = (recommend_portrait_preset(args.fps) if args.portrait else recommend_preset(args.height, args.fps))
+            if args.portrait:
+                preset = recommend_portrait_preset(args.fps)
+            elif args.square:
+                preset = recommend_square_preset(args.fps)
+            else:
+                preset = recommend_preset(args.height, args.fps)
 
             out = {
                 "name": preset.name,
@@ -675,15 +1036,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 print(data)
         elif args.command == "watchdog":
-            dog = StreamWatchdog(drop_after_s=args.drop_after, recover_after_s=args.recover_after)
-            for lineno, raw_line in enumerate(sys.stdin, start=1):
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                now, ok = _parse_heartbeat_line(stripped, lineno)
-                action = dog.update(now, ok)
-                if action is not None:
-                    print(action)
+            dog = StreamWatchdog(
+                drop_after_s=args.drop_after,
+                recover_after_s=args.recover_after,
+                silence_timeout_s=args.silence_timeout,
+            )
+            if args.silence_timeout is None:
+                for lineno, raw_line in enumerate(sys.stdin, start=1):
+                    _update_watchdog(dog, raw_line, lineno)
+            else:
+                _watchdog_with_silence(dog)
         elif args.command == "relay":
             config = load_relay_spec(args.spec)
             target = write_mediamtx_config(config, args.out, force=args.force)
@@ -705,7 +1067,19 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "profiles": [profile.to_dict() for profile in list_encoder_profiles()],
                 }
             print(json.dumps(out, indent=2))
-    except (ValueError, OSError) as exc:
+        elif args.command == "mediamtx":
+            client = MediaMTXClient(args.url, timeout=args.timeout)
+            if args.target == "paths":
+                items = client.list_paths(page=args.page, items_per_page=args.items_per_page)
+            elif args.target == "srt":
+                items = client.list_srt_conns(page=args.page, items_per_page=args.items_per_page)
+            else:
+                items = client.list_rtmp_conns(page=args.page, items_per_page=args.items_per_page)
+            if args.json:
+                print(json.dumps({"target": args.target, "items": [item.to_dict() for item in items]}, indent=2))
+            else:
+                print(format_mediamtx_summary(args.target, items))
+    except (ValueError, OSError, MediaMTXManagerError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
